@@ -139,6 +139,11 @@ impl Change<'_, '_> {
                 },
             )?;
         }
+        self.tx.db.execute("UPDATE approvals SET delivery='unknown' WHERE id IN (SELECT id FROM callbacks WHERE session=? AND state='delivering')",[&s.session_id])?;
+        self.tx.db.execute(
+            "UPDATE callbacks SET state='resolved' WHERE session=? AND state='delivering'",
+            [&s.session_id],
+        )?;
         self.clear_callbacks(&s.session_id, None)?;
         s.state = state;
         s.error = error;

@@ -5,13 +5,13 @@ use subtle::ConstantTimeEq;
 impl ServiceBackend {
     pub(super) fn write_once(
         &self,
-        l: &mut Live,
+        mut l: MutexGuard<'_, Live>,
         peer: Peer,
         m: Method,
         p: Value,
     ) -> Result<Value> {
         let params_hash = hash(&p);
-        let (reply, fresh) = self.commit(l, |c| {
+        let (reply, fresh) = self.commit(&l, |c| {
             let (task, id) = match m {
                 Method::TaskCreate => {
                     let task = p["taskId"].as_str().unwrap();
@@ -79,15 +79,24 @@ impl ServiceBackend {
                     let sid = p["sessionId"].as_str().unwrap();
                     let turn = p["turnId"].as_str().unwrap();
                     let input = p["input"].as_str().unwrap();
-                    let h = l.processes.get_mut(sid).ok_or(ErrorReason::InternalError)?;
-                    let delivered = if m == Method::TurnStart {
-                        h.start_turn(turn, input)
-                    } else {
-                        h.append(turn, input)
-                    };
-                    if delivered.is_err() {
-                        self.fail(l, sid, "harness_lost")?;
-                    }
+                    return self.call_process(
+                        l,
+                        sid,
+                        |h| {
+                            if m == Method::TurnStart {
+                                h.start_turn(turn, input)
+                            } else {
+                                h.append(turn, input)
+                            }
+                        },
+                        |live, delivered| {
+                            if delivered.is_err() {
+                                self.fail(live, sid, "harness_lost")?;
+                            }
+                            Ok(reply.clone())
+                        },
+                        || Ok(reply.clone()),
+                    );
                 }
                 _ => {}
             }
@@ -257,7 +266,7 @@ impl ServiceBackend {
     }
     pub(super) fn end_session(
         &self,
-        l: &mut Live,
+        mut l: MutexGuard<'_, Live>,
         peer: Peer,
         p: &Value,
         cancel: bool,
@@ -277,40 +286,51 @@ impl ServiceBackend {
             }
             Ok(s)
         })?;
-        let mut process = l.processes.get_mut(sid);
-        let (state, by, error) = if cancel {
+        if cancel {
             if let Some((sink, _)) = l.starting.remove(sid) {
                 sink.cancel_start();
             }
-            if let Some(h) = process {
-                h.terminate();
+            if l.in_flight.contains_key(sid)
+                && let Some(sink) = l.termination.get(sid)
+            {
+                sink.cancel_start();
             }
-            (
-                SessionState::Cancelled,
-                Some(if peer.role == Role::Browser {
-                    CancelledBy::Ui
+            if let Some(process) = l.processes.get_mut(sid) {
+                process.terminate();
+            }
+            self.flush_streams(&mut l, &s, None, None)?;
+            let by = if peer.role == Role::Browser {
+                CancelledBy::Ui
+            } else {
+                CancelledBy::Owner
+            };
+            let value = self.commit(&l, |c| c.end(s, SessionState::Cancelled, None, Some(by)))?;
+            l.forget_session(sid);
+            self.ready.notify_all();
+            return Ok(value);
+        }
+        self.call_process(
+            l,
+            sid,
+            |h| h.finish(),
+            |live, result| {
+                let (state, error) = if result.is_ok() {
+                    (SessionState::Completed, None)
                 } else {
-                    CancelledBy::Owner
-                }),
-                None,
-            )
-        } else if process.as_mut().is_some_and(|h| h.finish().is_ok()) {
-            (SessionState::Completed, None, None)
-        } else {
-            if let Some(h) = process {
-                h.terminate();
-            }
-            (SessionState::Failed, None, Some("harness_lost".into()))
-        };
-        self.flush_streams(l, &s, None, None)?;
-        let result = self.commit(l, |c| c.end(s, state, error, by))?;
-        l.forget_session(sid);
-        self.ready.notify_all();
-        Ok(result)
+                    live.processes.get_mut(sid).unwrap().terminate();
+                    (SessionState::Failed, Some("harness_lost".into()))
+                };
+                self.flush_streams(live, &s, None, None)?;
+                let value = self.commit(live, |c| c.end(s, state, error, None))?;
+                live.forget_session(sid);
+                Ok(value)
+            },
+            || Err(ErrorReason::Conflict.into()),
+        )
     }
     pub(super) fn interrupt(
         &self,
-        l: &mut Live,
+        l: MutexGuard<'_, Live>,
         peer: Peer,
         p: TurnInterruptParams,
     ) -> Result<Value> {
@@ -320,22 +340,25 @@ impl ServiceBackend {
             let t = active_turn(db, &p.session_id, &p.turn_id)?;
             Ok((s, t))
         })?;
-        if l.processes
-            .get_mut(&p.session_id)
-            .ok_or(ErrorReason::InternalError)?
-            .interrupt(&p.turn_id)
-            .is_err()
-        {
-            self.fail(l, &p.session_id, "harness_lost")?;
-            return Err(ErrorReason::InternalError.into());
-        }
-        self.flush_streams(l, &s, Some(&p.turn_id), None)?;
-        let result = self.commit(l, |c| {
-            let result = c.end_turn(&s, t, TurnState::Interrupted)?;
-            c.waiting_state(s)?;
-            Ok(result)
-        })?;
-        l.pending.retain(|_, pnd| pnd.session() != p.session_id);
-        Ok(result)
+        self.call_process(
+            l,
+            &p.session_id,
+            |h| h.interrupt(&p.turn_id),
+            |l, result| {
+                if result.is_err() {
+                    self.fail(l, &p.session_id, "harness_lost")?;
+                    return Err(ErrorReason::InternalError.into());
+                }
+                self.flush_streams(l, &s, Some(&p.turn_id), None)?;
+                let result = self.commit(l, |c| {
+                    let result = c.end_turn(&s, t, TurnState::Interrupted)?;
+                    c.waiting_state(s)?;
+                    Ok(result)
+                })?;
+                l.pending.retain(|_, pnd| pnd.session() != p.session_id);
+                Ok(result)
+            },
+            || Err(ErrorReason::Conflict.into()),
+        )
     }
 }

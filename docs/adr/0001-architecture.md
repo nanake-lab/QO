@@ -107,8 +107,8 @@ Windows 本机使用 Rust test profile、SQLite WAL 和 Node 命令输出 4 MiB�
 **决定 / 理由**　服务只为内置界面登记固定所有者。浏览器或桌面 WebView 完成换码后即可重新取得该界面的任务；两种入口对同一请求竞争时仍只提交一份决定。浏览器不保存任务密钥，也无需导出恢复文件。外部客户端每任务生成独立 32 字节 ownerKey，线上编码为 64 位小写十六进制，服务只保存校验值；原生服务令牌本身没有审批权。外部客户端只能对自己创建或凭正确密钥 attach 的任务作决定，重新 attach 时撤下旧连接的处理权。QO 不保存外部客户端的身份或记忆。内置界面取消外部会话时，依第 5.4 条撤销该会话全部未决审批和输入。之后提交审批决定或回答输入均返回 `request_withdrawn`，与摘要不符和审批超时分别处理。
 
 1. 适配器保存上游 RPC 请求 ID 与进程实例的对应关系，连同原样的 method、params 和执行所需的命令或变更上下文，冻结为只读审批材料。请求缺少必要的命令、目标路径或待修改内容时，先关联同一 item 的数据。仍无法展示实际操作就中止该回调。人读的 summary 与核对用的 digest 都取自同一份材料。从收到的 ApprovalRequest 去掉 digest 和 state 即得到 ApprovalDigestInput。缺省的 turnId、itemId 整个省略，操作上下文位于 raw.context。对该对象做 RFC 8785 规范化，取 UTF-8 字节的 SHA-256，输出小写十六进制 digest。服务和客户端共用 `qo_protocol::approval_digest`。[ApprovalDigestInput](../../packages/protocol/schema/protocol.json#/definitions/ApprovalDigestInput) · [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785)
-2. 通过所有者的私有通知或私有读取交付材料。MCP 征询和旧版请求可能缺少 turnId、itemId；按已知进程、线程和原 RPC id 关联任务，不能唯一定位的请求直接拒绝。公开状态、重放日志、诊断和测试样本不携带凭据、ownerKey 或审批原文。处理输入回调时按原请求中各题的 secret 标记识别敏感回答。敏感回答只在私有回调中交付，不进入公开事件、日志或诊断。原始审批材料仅在处理中的服务内存保存。持久索引保留 ID、状态、到期时间和摘要哈希。命令、用户输入、差异和输出在进入投影或事件之前过滤凭据。无法安全公开的内容仅给状态。认证回调由 CLI 自行处理，不作为命令或审批展示。 服务在内存中登记本次原生令牌、桌面令牌、收到的 ownerKey 和转交给 CLI 的凭据变量值，按原值替换为 `[redacted]`。同样替换 `sk-` 加至少 16 个字母、数字、下划线或连字符，Bearer 加空格或制表符及其后的非空白值，以及连续至少 64 个十六进制字符。每个条目单独保留至少 64 字节或最长已知秘密所需的尾部，命中跨界时一起保留，直到可以完整替换。终态提交前发出剩余安全文本。stderr 使用同一过滤器，仅写入服务标准错误。
-3. 服务在同一事务校验归属、pending、到期时间与 digest，原子记录决定。摘要不符只拒绝本次提交。征询的表单回答须通过该请求的模式校验，权限批准仅能返回此次列明的权限。对于仅能授予更广权限或需要额外信任流程的请求，本版返回拒绝或取消。如果上游回调或关联条目在等待时变更了实际操作，立即撤销旧请求，按新材料重新索取决定。相同 decisionId 和相同内容的重试返回现有结果，复用 ID 改内容或竞争提交第二份决定返回 conflict。只向原来的上游回调交付一次，接受仅限这次操作，拒绝权利扩展、永久规则和会话级授权。`approval.decide` 尝试交付后才返回，delivery 限 sent 或 unknown。若服务在记录决定后、交付前崩溃，`approval.get` 可能短暂读到 recorded，重启对账后改为 unknown 并结束受影响会话。客户端通过查询取得最终状态，无需另订交付通知。服务不会重新发送授权以探测执行结果。
+2. 通过所有者的私有通知或私有读取交付材料。MCP 征询和旧版请求可能缺少 turnId、itemId；按已知进程、线程和原 RPC id 关联任务，不能唯一定位的请求直接拒绝。公开状态、重放日志、诊断和测试样本不携带凭据、ownerKey 或审批原文。处理输入回调时按原请求中各题的 secret 标记识别敏感回答。敏感回答只在私有回调中交付，不进入公开事件、日志或诊断。原始审批材料仅在处理中的服务内存保存。持久索引保留 ID、状态、到期时间和摘要哈希。命令、用户输入、差异和输出在进入投影或事件之前过滤凭据。无法安全公开的内容仅给状态。认证回调由 CLI 自行处理，不作为命令或审批展示。 服务在内存中登记本次原生令牌、桌面令牌、收到的 ownerKey 和转交给 CLI 的凭据变量值，按原值替换为 `[redacted]`。同样替换 `sk-` 加至少 16 个字母、数字、下划线或连字符，大小写不敏感的 Bearer 加空格或制表符及至少 16 个令牌字符（字母、数字、点、下划线、波浪号、加号、斜线、连字符，末尾可带等号），以及连续至少 64 个十六进制字符。每个条目单独保留至少 64 字节或最长已知秘密所需的尾部，命中跨界时一起保留，直到可以完整替换。终态提交前发出剩余安全文本。stderr 使用同一过滤器，仅写入服务标准错误。
+3. 服务在同一事务校验归属、pending、到期时间与 digest，原子记录决定。摘要不符只拒绝本次提交。征询的表单回答须通过该请求的模式校验，权限批准仅能返回此次列明的权限。对于仅能授予更广权限或需要额外信任流程的请求，本版返回拒绝或取消。如果上游回调或关联条目在等待时变更了实际操作，立即撤销旧请求，按新材料重新索取决定。相同 decisionId 和相同内容的重试返回现有结果，复用 ID 改内容或竞争提交第二份决定返回 conflict。只向原来的上游回调交付一次，接受仅限这次操作，拒绝权利扩展、永久规则和会话级授权。`approval.decide` 尝试交付后才返回，delivery 限 sent 或 unknown。若服务在记录决定后、交付前崩溃，`approval.get` 可能短暂读到 recorded，重启对账后改为 unknown 并结束受影响会话。客户端通过查询取得最终状态，无需另订交付通知。Codex 写入管道后先记 sent。收到同一进程、同一 RPC ID 的 `serverRequest/resolved` 后确认交付。确认前进程丢失或服务重启，交付记 unknown，会话以 failed 结束。决定只发送一次。
 4. 审批有效期默认 10 分钟，可用 `approvalTtlSeconds` 配置，给用户留出阅读时间并限制陈旧授权。客户端断线时解绑，上游继续等待。到期使旧 ID 失效，上游仍等待。所有者回来后用 list 查看，renew 仅对仍活着的原回调重新核对材料，签发新 ID、digest 和期限。取消、进程退出或上游撤回时撤销所有相关请求。与决定竞争时按事务顺序处理。没有定时批准、缺省批准或其他客户端接管的路径。
 
 ## 6. 适配器与版本边界
@@ -125,20 +125,22 @@ Windows 本机使用 Rust test profile、SQLite WAL 和 Node 命令输出 4 MiB�
 | 回调与回复 | 按下表分类，使用上游原 RPC id 响应。每条 JSON 消息单独占一行，stdout 只作协议通道，stderr 和凭据载荷不进入公开事件 |
 | 条目、终态和用量 | 消费 item 变化、turn/completed、thread/tokenUsage/updated。上游撤回或解析失败时通知服务 |
 
-轮次使用 Codex 返回的上游 ID 做 steer 与 interrupt。界面展示助手文本、命令和逐文件差异，推理及其他上游条目暂时省略。补丁更新使用上游最新的逐文件差异快照。3/5 收到任何上游回调都按原请求 ID 回复 unsupported 错误并结束会话。离线测试用真实登录的 0.162.1 录下正常完成、追加、打断及强制结束，保留与轮次映射有关的双向帧并替换上游标识。正常与追加录制里均有真实用量回报。[录制样本](../../packages/adapter-codex/fixtures)
+轮次使用 Codex 返回的上游 ID 做 steer 与 interrupt。界面展示助手文本、命令和逐文件差异，推理及其他上游条目暂时省略。补丁更新使用上游最新的逐文件差异快照。审批、征询和输入按下表转给任务所有者。离线测试用真实登录的 0.162.1 录下正常完成、追加、打断及强制结束，保留与轮次映射有关的双向帧并替换上游标识。正常与追加录制里均有真实用量回报。[录制样本](../../packages/adapter-codex/fixtures)
 
 固定版 [harness 锁](../../config/harness.lock.json) 指向 Codex 0.162.1。启动命令为 `codex app-server`，使用默认 stdio JSONL。升级时重新核验版本与线协议，未经校验的版本不能启动会话。生成器直接调用工作区固定版本的 `codex app-server generate-json-schema --out <临时目录>`，从稳定的 ServerRequest 导出 Rust 载荷类型和方法枚举。已提交的 schema、绑定、枚举都由 CI 重新生成比对。Rust 的穷尽匹配让新增的回调必须得到明确分类。协议材料由适配器保存原始 JSON，生成类型用于解释字段，保留计算摘要所需的原文。[固定版发布记录](https://github.com/openai/codex/releases/tag/rust-v0.162.1) · [回调原始 schema](../../packages/adapter-codex/schema/ServerRequest.json)
 
 | 固定版服务端请求 | 处理 |
 | --- | --- |
 | `item/commandExecution/requestApproval`、`item/fileChange/requestApproval` | 向所有者展示命令或变更，只允许针对本次操作的决定。 |
-| `item/permissions/requestApproval` | 展示原权限集，只能授予请求内能够限于本次的权限，或拒绝。 |
-| `mcpServer/elicitation/request` | 表单或 URL 征询交给任务所有者，按上游类型回复或取消。不能把打开 URL 或返回表单内容当作普通命令同意。 |
+| `item/permissions/requestApproval` | 展示请求的权限。0.162.1 最短授权为整轮，拒绝时返回空权限集。 |
+| `mcpServer/elicitation/request` | 表单按原 schema 校验所有者填写的字段后提交。URL 和需要额外信任的征询交给所有者取消。 |
 | `execCommandApproval`、`applyPatchApproval` | 旧版命令和补丁回调，同样经过所有者审批。 |
 | `item/tool/requestUserInput` | 私有输入请求，按原始关联 ID 回答。 |
 | `item/tool/call`、`account/chatgptAuthTokens/refresh`、`attestation/generate` | 第一版未启用这些能力，显式拒绝。认证材料不进入审批流或日志。 |
 
 QO 自身的契约来自 [packages/protocol/schema](../../packages/protocol/schema)。同一组 JSON Schema 经 `pnpm generate` 生成 Rust 与 TS，生成物进库。2/4 定义全部对象、事件、校验器和样例，3/4 实现假服务端，4/5 补全契约，5/5 运行一致性测试。两平台用 `pnpm generate:check` 检查生成物，差异即失败。
+
+4/6 的八段样本来自 Linux 上的固定版 app-server。本地 Responses 服务指定测试工具调用，本地 MCP 服务发起表单征询。输入样本保留题目 ID 和 secret 标志，秘密题交付空答案。
 
 每家适配器用脱敏的离线录制覆盖正常轮次、交错的审批回调、拒绝、打断、用量、撤销和异常退出。保留双向消息顺序、关联 ID 关系、预期 QO 输出。测试无需账户或模型。假服务端和外部一致性测试验证 QO 的线协议，真实厂商的转换由各自适配器卡验证。TypeScript 只生成静态类型。网页只连接本机服务，5/5 的一致性测试用 Rust 出参校验器逐条检查回复和通知，网页无需额外的运行时校验库。
 
@@ -148,7 +150,7 @@ QO 自身的契约来自 [packages/protocol/schema](../../packages/protocol/sche
 
 **决定 / 理由**　仅给 QO 启动的子进程设置专用 `CODEX_HOME=<状态目录>/codex`，启动 app-server 的私有 stdio。父进程和日常开发的 Codex 配置独立。凭据只来自明确传入子进程的环境变量或专用 CLI 的既有登录状态。服务不复制日常登录文件，不向 harness 传递 QO 令牌或任务密钥。
 
-默认在服务的 PATH 中解析 Codex 可执行文件，`settings.json` 的 `codexPath` 可指定路径。每次打开会话先提交 `starting`，再释放 SQLite 写锁与服务状态锁，校验版本并握手。其他客户端此时可读取、写入或取消。启动结果通过事件线程提交为 `idle` 或 `failed`，并在同一事务定下原始回执。相同参数重试只等同一结果，取消和重启对账也能完成回执。
+默认在服务的 PATH 中解析 Codex 可执行文件，`settings.json` 的 `codexPath` 可指定路径。每次打开会话先提交 `starting`，再释放 SQLite 写锁与服务状态锁，校验版本并握手。其他客户端此时可读取、写入或取消。启动结果通过事件线程提交为 `idle` 或 `failed`，并在同一事务定下原始回执。相同参数重试只等同一结果，取消和重启对账也能完成回执。 结束会话和轮次请求等待子进程时也释放服务锁。同一会话的进程操作按序执行，读取状态和其他会话的写入可以继续。取消会话会终止在途操作，迟到的回复不能覆盖取消状态。
 
 子进程清空继承环境后只取存在的 PATH、PATHEXT、HOME、USERPROFILE、SystemRoot、WINDIR、COMSPEC、TEMP、TMP、TMPDIR、LANG、LC_ALL、LC_CTYPE、APPDATA、LOCALAPPDATA。服务另设专用 CODEX_HOME，凭据白名单目前只有 OPENAI_API_KEY。每个会话独占一个 JSONL 进程。Windows 用 `CreateJobObjectW`、`SetInformationJobObject` 设置 KILL_ON_JOB_CLOSE，挂起创建后调用 `AssignProcessToJobObject`，再恢复主线程。如果服务恰在分配 Job 前崩溃，挂起的子进程可能残留，此时它尚未执行用户代码。Unix 单独建进程组，终止时向整组发送 SIGKILL。Linux 在 exec 前调用 `prctl(PR_SET_PDEATHSIG, SIGKILL)` 并复核父 PID，创建线程与子进程句柄同寿命。父进程猝死时该信号只直接送给 Codex。macOS 在服务崩溃时依靠 stdin EOF。finish 先关闭 stdin，默认给 CLI 5 秒完成收尾，可调 `harnessFinishSeconds`，超时结束进程树。cancel 立即结束进程树。
 
@@ -160,7 +162,7 @@ QO 自身的契约来自 [packages/protocol/schema](../../packages/protocol/sche
 
 **候选**　JSONL 容易逐行查看，但跨文件更新索引、审批状态和游标需要额外恢复协议。SQLite 可在一个事务完成这些操作。
 
-**决定 / 理由**　服务独占 SQLite 写入，使用事务和 WAL。数据库保存任务与会话索引、当前展示状态、所有权校验值、审批决定元数据和公共事件。Codex 的原始线程档案留在专用 CODEX_HOME。QO 只保存向客户端提供状态和回放所需的投影。环境变量、登录文件、令牌和完整 harness 收发包不入库。
+**决定 / 理由**　服务独占 SQLite 写入，使用事务和 WAL。数据库保存任务与会话索引、当前展示状态、所有权校验值、审批决定元数据和公共事件。QO 请求临时 Codex 线程，并核对生效的 ephemeral 标志，避免 CLI 将秘密题答案写进原始线程档案。QO 只保存向客户端提供状态和回放所需的投影。环境变量、登录文件、令牌和完整 harness 收发包不入库。
 
 写操作由同一把写锁串行使用一个 SQLite 连接，读取另开 WAL 快照。`task.create`、`session.open`、`turn.start`、`turn.append` 和 `approval.decide` 的回执共用客户端 ID 主键。方法、任务、关联审批和完整参数的规范化哈希都参与核对。决定回执只引用审批记录，重试从记录取最终交付状态。
 

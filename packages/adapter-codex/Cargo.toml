@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+jsonschema = { version = "=0.63.2", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 qo-harness = { version = "=0.1.0", path = "../server/harness" }

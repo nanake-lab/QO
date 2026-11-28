@@ -3,7 +3,22 @@ use crate::backend::Outbound;
 use std::time::Duration;
 
 struct Factory(mpsc::Sender<EventSink>, mpsc::Sender<(String, Reply)>);
-struct Process(mpsc::Sender<(String, Reply)>);
+struct Process(mpsc::Sender<(String, Reply)>, Option<Gate>);
+struct Gate {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+impl Process {
+    fn wait(&self) -> io::Result<()> {
+        if let Some(gate) = &self.1 {
+            gate.entered.send(()).unwrap();
+            gate.release
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+}
 
 #[test]
 fn an_overflowing_subscriber_can_resume_from_its_applied_cursor() {
@@ -61,7 +76,7 @@ impl HarnessFactory for Factory {
     fn start(&self, _: &Task, _: &SessionOpenParams, sink: EventSink) -> io::Result<Started> {
         self.0.send(sink).unwrap();
         Ok(Started {
-            process: Box::new(Process(self.1.clone())),
+            process: Box::new(Process(self.1.clone(), None)),
             version: "1".into(),
             model: None,
             reasoning_effort: None,
@@ -70,6 +85,9 @@ impl HarnessFactory for Factory {
     }
 }
 impl Harness for Process {
+    fn awaits_resolution(&self) -> bool {
+        true
+    }
     fn valid_decision(
         &self,
         _: &str,
@@ -86,10 +104,10 @@ impl Harness for Process {
         Ok(())
     }
     fn interrupt(&mut self, _: &str) -> io::Result<()> {
-        Ok(())
+        self.wait()
     }
     fn finish(&mut self) -> io::Result<()> {
-        Ok(())
+        self.wait()
     }
     fn terminate(&mut self) {}
     fn reply(&mut self, callback: &str, reply: Reply) -> io::Result<()> {
@@ -228,6 +246,23 @@ async fn withdrawal_reveals_waiting_input_and_secret_is_delivered_only_to_its_ca
         call(Method::StateGet, json!({}))["sessions"][0]["state"],
         "running"
     );
+    let item = Uuid::new_v4().to_string();
+    let stamp = now();
+    let echo = json!({"kind":"assistant_message","itemId":item,"turnId":turn,"startedAt":stamp,"endedAt":stamp,"state":"completed","content":secret});
+    sink.send(HarnessEvent::Item(serde_json::from_value(echo).unwrap()))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = call(Method::StateGet, json!({}));
+            if let Some(i) = snapshot["items"].as_array().unwrap().first() {
+                assert_eq!(i["content"], "[redacted]");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     for file in std::fs::read_dir(dir.path()).unwrap() {
         let path = file.unwrap().path();
         if path.is_file() {
@@ -634,4 +669,223 @@ fn configured_cli_version_mismatch_is_a_failed_session_with_both_versions() {
             actual.trim()
         )
     );
+}
+
+#[test]
+fn slow_finish_and_interrupt_allow_other_clients_to_read_and_write() {
+    struct GatedFactory(Mutex<Option<Gate>>);
+    impl HarnessFactory for GatedFactory {
+        fn name(&self) -> &str {
+            "gated"
+        }
+        fn start(&self, _: &Task, _: &SessionOpenParams, _: EventSink) -> io::Result<Started> {
+            Ok(Started {
+                process: Box::new(Process(mpsc::channel().0, self.0.lock().unwrap().take())),
+                version: "1".into(),
+                model: None,
+                reasoning_effort: None,
+                service_tier: None,
+            })
+        }
+    }
+    for (method, cancel) in [
+        (Method::SessionFinish, false),
+        (Method::TurnInterrupt, false),
+        (Method::TurnInterrupt, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::default();
+        let (entered, started) = mpsc::channel();
+        let (release, waiting) = mpsc::channel();
+        let factory = GatedFactory(Mutex::new(Some(Gate {
+            entered,
+            release: waiting,
+        })));
+        let server = ServiceBackend::new(
+            Store::open_in(dir.path(), &settings).unwrap(),
+            &settings,
+            dir.path().into(),
+            Some(Box::new(factory)),
+        )
+        .unwrap();
+        let id = || Uuid::new_v4().to_string();
+        let (task, session, turn) = (id(), id(), id());
+        let owner = Peer {
+            id: 1,
+            role: Role::Browser,
+        };
+        let observer = Peer { id: 2, ..owner };
+        server
+            .call(
+                owner,
+                Method::TaskCreate,
+                json!({"taskId":task,"name":"first"}),
+            )
+            .unwrap();
+        let target = json!({"taskId":task,"sessionId":session});
+        server
+            .call(owner, Method::SessionOpen, target.clone())
+            .unwrap();
+        let args = if method == Method::TurnInterrupt {
+            server
+                .call(
+                    owner,
+                    Method::TurnStart,
+                    json!({"sessionId":session,"turnId":turn,"input":"test"}),
+                )
+                .unwrap();
+            json!({"sessionId":session,"turnId":turn})
+        } else {
+            target.clone()
+        };
+        let worker = server.clone();
+        let action = thread::spawn(move || worker.call(owner, method, args));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let worker = server.clone();
+        let (ack, checked) = mpsc::channel();
+        let read_write = thread::spawn(move || {
+            let snapshot = worker.call(observer, Method::StateGet, json!({})).unwrap();
+            assert_eq!(
+                snapshot["sessions"][0]["state"],
+                if method == Method::SessionFinish {
+                    "idle"
+                } else {
+                    "running"
+                }
+            );
+            worker
+                .call(
+                    observer,
+                    Method::TaskCreate,
+                    json!({"taskId":id(),"name":"second"}),
+                )
+                .unwrap();
+            if cancel {
+                worker
+                    .call(observer, Method::SessionCancel, target)
+                    .unwrap();
+            }
+            ack.send(()).unwrap();
+        });
+        let result = checked.recv_timeout(Duration::from_secs(3));
+        release.send(()).unwrap();
+        result.unwrap();
+        read_write.join().unwrap();
+        let result = action.join().unwrap();
+        if cancel {
+            assert_eq!(result, Err(ErrorReason::Conflict.into()));
+            assert_eq!(
+                server.call(owner, Method::StateGet, json!({})).unwrap()["sessions"][0]["state"],
+                "cancelled"
+            );
+        } else {
+            assert_eq!(
+                result.unwrap()["state"],
+                if method == Method::SessionFinish {
+                    "completed"
+                } else {
+                    "interrupted"
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn crash_marks_only_unconfirmed_decisions_unknown_and_never_replays_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings::default();
+    let (started, process) = mpsc::channel();
+    let (replies, received) = mpsc::channel();
+    let backend = ServiceBackend::new(
+        Store::open_in(dir.path(), &settings).unwrap(),
+        &settings,
+        dir.path().join("workspaces"),
+        Some(Box::new(Factory(started, replies))),
+    )
+    .unwrap();
+    let peer = Peer {
+        id: 1,
+        role: Role::Browser,
+    };
+    let (tx, mut private) = tokio::sync::mpsc::channel(8);
+    backend.connected(
+        peer,
+        Notifications {
+            tx,
+            overflow: tokio::sync::watch::channel(false).0,
+        },
+    );
+    let call = |m, v| backend.call(peer, m, v).unwrap();
+    let task = Uuid::new_v4().to_string();
+    let session = Uuid::new_v4().to_string();
+    let turn = Uuid::new_v4().to_string();
+    call(Method::TaskCreate, json!({"taskId":task,"name":"test"}));
+    call(
+        Method::SessionOpen,
+        json!({"taskId":task,"sessionId":session}),
+    );
+    call(
+        Method::TurnStart,
+        json!({"sessionId":session,"turnId":turn,"input":"review"}),
+    );
+    let sink = process.recv().unwrap();
+    let mut decisions = vec![];
+    for key in ["confirmed", "unconfirmed"] {
+        sink.send(HarnessEvent::Approval {
+            callback: key.into(),
+            turn: Some(turn.clone()),
+            item: None,
+            material: Material {
+                kind: ApprovalKind::Permissions,
+                raw: RawRequest {
+                    method: "item/permissions/requestApproval".into(),
+                    params: Default::default(),
+                    context: None,
+                },
+                summary: "test".into(),
+            },
+        })
+        .unwrap();
+        let Some(Outbound::Frames(frames)) =
+            tokio::time::timeout(Duration::from_secs(5), private.recv())
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        let a = &frames[0]["params"];
+        let p = json!({"taskId":task,"approvalId":a["approvalId"],"decisionId":Uuid::new_v4().to_string(),"digest":a["digest"],"choice":"deny"});
+        assert_eq!(call(Method::ApprovalDecide, p.clone())["delivery"], "sent");
+        let (sent, Reply::Decision { approval_id, .. }) = received.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(sent, key);
+        if key == "confirmed" {
+            sink.send(HarnessEvent::DeliveryConfirmed {
+                approval: approval_id,
+            })
+            .unwrap();
+        }
+        decisions.push(p);
+    }
+    sink.send(HarnessEvent::Exited).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while call(Method::StateGet, json!({}))["sessions"][0]["state"] != "failed" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for (p, expected) in decisions.into_iter().zip(["sent", "unknown"]) {
+        assert_eq!(
+            call(
+                Method::ApprovalGet,
+                json!({"taskId":task,"approvalId":p["approvalId"]})
+            )["decision"]["delivery"],
+            expected
+        );
+        assert_eq!(call(Method::ApprovalDecide, p)["delivery"], expected);
+    }
+    assert!(received.try_recv().is_err());
 }

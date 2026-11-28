@@ -18,6 +18,9 @@ pub trait Harness: Send {
     fn start_turn(&mut self, turn: &str, input: &str) -> io::Result<()>;
     fn append(&mut self, turn: &str, input: &str) -> io::Result<()>;
     fn interrupt(&mut self, turn: &str) -> io::Result<()>;
+    fn callback_live(&self, _callback: &str) -> bool {
+        true
+    }
     /// Validate the submitted choice and form or permission fields against the frozen callback.
     fn valid_decision(
         &self,
@@ -26,6 +29,10 @@ pub trait Harness: Send {
         choice: Choice,
         answer: Option<&Map<String, Value>>,
     ) -> bool;
+    /// Codex acknowledges a response separately on its read stream.
+    fn awaits_resolution(&self) -> bool {
+        false
+    }
     fn reply(&mut self, callback: &str, reply: Reply) -> io::Result<()>;
     fn finish(&mut self) -> io::Result<()>;
     fn terminate(&mut self);
@@ -52,6 +59,7 @@ pub struct Started {
 
 pub enum Reply {
     Decision {
+        approval_id: Id,
         choice: Choice,
         answer: Option<Map<String, Value>>,
     },
@@ -89,6 +97,9 @@ pub enum HarnessEvent {
         callback: String,
         turn: Id,
         questions: Vec<InputQuestion>,
+    },
+    DeliveryConfirmed {
+        approval: Id,
     },
     Withdrawn {
         callback: String,

@@ -2,8 +2,15 @@ use regex::Regex;
 use std::sync::{LazyLock, RwLock};
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i:Bearer)[\t ]+(?:[^\s]+|$)|sk-[A-Za-z0-9_-]{16,}|[[:xdigit:]]{64,}").unwrap()
+    Regex::new(
+        r"(?i:Bearer)[\t ]+[A-Za-z0-9._~+/\-]{16,}=*|sk-[A-Za-z0-9_-]{16,}|[[:xdigit:]]{64,}",
+    )
+    .unwrap()
 });
+
+// Keep a marker with trailing whitespace or a still-short value until the next delta.
+static BEARER_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i:Bearer)[\t ]+[A-Za-z0-9._~+/\-]{0,15}\z").unwrap());
 
 /// Shared by the process reader (stderr) and the service (public state).
 #[derive(Default)]
@@ -30,6 +37,9 @@ impl Secrets {
         } else {
             text.floor_char_boundary(text.len().saturating_sub(tail))
         };
+        if !end && let Some(m) = BEARER_PREFIX.find(text) {
+            cut = cut.min(m.start());
+        }
         if cut == 0 {
             return (String::new(), 0);
         }
@@ -99,6 +109,29 @@ impl StreamText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bearer_prose_and_short_known_credentials() {
+        let secrets = Secrets::default();
+        assert_eq!(
+            secrets.text("the bearer of good news"),
+            "the bearer of good news"
+        );
+        assert_eq!(
+            secrets.text("Bearer 123456789012345"),
+            "Bearer 123456789012345"
+        );
+        assert_eq!(
+            secrets.text("BEARER 1234567890123456==; ok"),
+            "[redacted]; ok"
+        );
+        secrets.remember("short-key");
+        assert_eq!(secrets.text("Bearer short-key"), "Bearer [redacted]");
+        let mut stream = StreamText::default();
+        let mut out = stream.push(&secrets, &format!("prefix Bearer {}", " ".repeat(200)));
+        out += &stream.push(&secrets, "0123456789012345== end");
+        out += &stream.finish(&secrets);
+        assert_eq!(out, "prefix [redacted] end");
+    }
     #[test]
     fn arbitrary_boundaries_preserve_exact_generic_and_utf8_matches() {
         let secrets = Secrets::default();

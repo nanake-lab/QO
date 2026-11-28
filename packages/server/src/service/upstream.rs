@@ -232,6 +232,10 @@ impl ServiceBackend {
                 l.pending.insert(id, p);
                 Ok(())
             }
+            HarnessEvent::DeliveryConfirmed{approval}=>self.store.write(|db|{
+                db.db.execute("UPDATE callbacks SET state='resolved' WHERE id=? AND session=? AND state='delivering'",params![approval,sid])?;
+                Ok(())
+            }),
             HarnessEvent::Withdrawn { callback } => {
                 let Some(id) = l
                     .pending

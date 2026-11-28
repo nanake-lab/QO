@@ -10,7 +10,7 @@ use std::{
     collections::BTreeMap,
     io::{self, Write},
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, MutexGuard, mpsc},
     thread,
 };
 use uuid::Uuid;
@@ -75,6 +75,8 @@ struct Live {
     holders: BTreeMap<Id, u64>,
     streams: BTreeMap<(Id, Id, Id), StreamText>,
     starting: BTreeMap<Id, (EventSink, Vec<HarnessEvent>)>,
+    in_flight: BTreeMap<Id, Vec<HarnessEvent>>,
+    termination: BTreeMap<Id, EventSink>,
     processes: BTreeMap<Id, Box<dyn Harness>>,
     pending: BTreeMap<Id, Pending>,
 }
@@ -95,8 +97,13 @@ impl Live {
         self.streams.retain(|(session, _, _), _| session != sid);
         self.pending.retain(|_, p| p.session() != sid);
         self.processes.remove(sid);
+        self.in_flight.remove(sid);
+        self.termination.remove(sid);
     }
     fn stop(&mut self, operation: &str, error: storage::Error) -> ! {
+        for sink in self.termination.values() {
+            sink.cancel_start();
+        }
         for process in self.processes.values_mut() {
             process.terminate();
         }
@@ -205,6 +212,10 @@ impl ServiceBackend {
                         early.push(event);
                         continue;
                     }
+                    if let Some(frames) = live.in_flight.get_mut(&sid) {
+                        frames.push(event);
+                        continue;
+                    }
                     if !live.processes.contains_key(&sid) {
                         continue;
                     }
@@ -214,7 +225,7 @@ impl ServiceBackend {
         Ok(backend)
     }
     fn complete_start(&self, live: &mut Live, sid: &str, result: io::Result<Started>) {
-        if let Some((_, early)) = live.starting.remove(sid) {
+        if let Some((sink, early)) = live.starting.remove(sid) {
             let changed = self.commit(live, |c| {
                 let mut s: Session = object(c.tx, Projection::Session, sid)?;
                 match &result {
@@ -243,6 +254,7 @@ impl ServiceBackend {
                 live.stop("completing session startup", e);
             }
             if let Ok(started) = result {
+                live.termination.insert(sid.into(), sink);
                 live.processes.insert(sid.into(), started.process);
                 for event in early {
                     if live.processes.contains_key(sid) {
@@ -326,7 +338,65 @@ impl ServiceBackend {
             Ok(())
         })
     }
-    fn dispatch(&self, l: &mut Live, peer: Peer, m: Method, p: Value) -> Result<Value> {
+    /// While stdio is busy, events from this process follow its RPC's committed state change.
+    fn call_process<T>(
+        &self,
+        mut live: MutexGuard<'_, Live>,
+        sid: &str,
+        run: impl FnOnce(&mut dyn Harness) -> io::Result<()>,
+        complete: impl FnOnce(&mut Live, io::Result<()>) -> Result<T>,
+        cancelled: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let mut process = live
+            .processes
+            .remove(sid)
+            .ok_or(ErrorReason::InternalError)?;
+        live.in_flight.insert(sid.to_owned(), Vec::new());
+        drop(live);
+        let result = run(process.as_mut());
+        let mut live = self.live.lock().unwrap();
+        let Some(events) = live.in_flight.remove(sid) else {
+            drop(live);
+            process.terminate();
+            return cancelled();
+        };
+        live.processes.insert(sid.to_owned(), process);
+        let value = complete(&mut live, result);
+        for event in events {
+            if !live.processes.contains_key(sid) {
+                break;
+            }
+            self.handle_event(&mut live, sid, event);
+        }
+        self.ready.notify_all();
+        value
+    }
+    fn dispatch(&self, peer: Peer, m: Method, p: Value) -> Result<Value> {
+        let mut guard = self.live.lock().unwrap();
+        if matches!(
+            m,
+            Method::TurnStart
+                | Method::TurnAppend
+                | Method::TurnInterrupt
+                | Method::SessionFinish
+                | Method::InputAnswer
+                | Method::ApprovalDecide
+                | Method::ApprovalRenew
+        ) {
+            while p["sessionId"]
+                .as_str()
+                .or_else(|| {
+                    p["approvalId"]
+                        .as_str()
+                        .and_then(|id| guard.pending.get(id))
+                        .map(Pending::session)
+                })
+                .is_some_and(|sid| guard.in_flight.contains_key(sid))
+            {
+                guard = self.ready.wait(guard).unwrap();
+            }
+        }
+        let l = &mut *guard;
         if peer.role == Role::Desktop {
             return Err(ErrorReason::Forbidden.into());
         }
@@ -356,11 +426,11 @@ impl ServiceBackend {
                 Ok(json!({}))
             }
             Method::SessionOpen => unreachable!(),
-            Method::TaskCreate | Method::TurnStart | Method::TurnAppend => self.write_once(l, peer, m, p),
+            Method::TaskCreate | Method::TurnStart | Method::TurnAppend => self.write_once(guard, peer, m, p),
             Method::TaskAttach => self.attach(l, peer, decode(p)?),
             Method::TaskClose => self.close_task(l, peer, &p),
-            Method::SessionFinish | Method::SessionCancel => self.end_session(l, peer, &p, m == Method::SessionCancel),
-            Method::TurnInterrupt => self.interrupt(l, peer, decode(p)?),
+            Method::SessionFinish | Method::SessionCancel => self.end_session(guard, peer, &p, m == Method::SessionCancel),
+            Method::TurnInterrupt => self.interrupt(guard, peer, decode(p)?),
             Method::ApprovalGet | Method::ApprovalList | Method::ApprovalRenew | Method::ApprovalDecide => self.approval_rpc(l, peer, m, p),
             Method::InputAnswer => self.answer(l, peer, decode(p)?),
         }
@@ -402,7 +472,7 @@ impl Backend for ServiceBackend {
         } else if m == Method::SessionOpen {
             self.open_session(p, args)
         } else {
-            self.dispatch(&mut self.live.lock().unwrap(), p, m, args)
+            self.dispatch(p, m, args)
         };
         result.map_err(|e| match e {
             storage::Error::Rejected(r) => r.into(),
