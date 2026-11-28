@@ -22,6 +22,7 @@ pub struct Wire {
     session: String,
     pub thread: String,
     pub turn: Option<(String, String)>, // QO and Codex IDs belong to different namespaces.
+    pub operations: BTreeMap<String, Value>,
     items: BTreeMap<(String, String), ItemRef>,
 }
 impl Wire {
@@ -30,12 +31,14 @@ impl Wire {
             session,
             thread,
             turn: None,
+            operations: BTreeMap::new(),
             items: BTreeMap::new(),
         }
     }
     pub fn begin(&mut self, local: String, remote: String) {
         self.turn = Some((local, remote));
         self.items.clear();
+        self.operations.clear();
     }
     pub fn notify(&mut self, method: &str, p: &Value, sink: &EventSink) -> io::Result<()> {
         if p.get("threadId").is_some_and(|t| t != &self.thread) {
@@ -63,6 +66,17 @@ impl Wire {
                 let item = &p["item"];
                 let key = field(item, "id")?;
                 let complete = method == "item/completed";
+                if complete {
+                    self.operations.remove(key);
+                } else if item["type"] == "commandExecution" {
+                    self.operations.insert(
+                        key.into(),
+                        json!({"command":item["command"],"cwd":item["cwd"]}),
+                    );
+                } else if item["type"] == "fileChange" {
+                    self.operations
+                        .insert(key.into(), json!({"changes":item["changes"]}));
+                }
                 let state = if !complete {
                     "running"
                 } else {
@@ -106,7 +120,10 @@ impl Wire {
                 }
             }
             "item/fileChange/patchUpdated" => {
-                self.changes(sink, &local, field(p, "itemId")?, "running", &p["changes"])
+                let key = field(p, "itemId")?;
+                self.operations
+                    .insert(key.into(), json!({"changes":p["changes"]}));
+                self.changes(sink, &local, key, "running", &p["changes"])
             }
             "item/agentMessage/delta" | "item/commandExecution/outputDelta" => {
                 let item = self
@@ -173,6 +190,41 @@ impl Wire {
             }
             _ => Ok(()),
         }
+    }
+    pub fn publish_operation(
+        &mut self,
+        sink: &EventSink,
+        turn: &str,
+        key: &str,
+        op: &Value,
+    ) -> io::Result<String> {
+        let path = if let Some(changes) = op.get("changes") {
+            self.changes(sink, turn, key, "running", changes)?;
+            field(&changes[0], "path")?
+        } else {
+            self.item(
+                sink,
+                turn,
+                key,
+                "",
+                "command_execution",
+                "running",
+                json!({"command":field(op,"command")?,"output":""}),
+            )?;
+            ""
+        };
+        Ok(self
+            .items
+            .get(&(key.into(), path.into()))
+            .ok_or_else(invalid)?
+            .id
+            .clone())
+    }
+    pub fn operation_item(&self, key: &str, op: &Value) -> Option<String> {
+        let path = op["changes"][0]["path"].as_str().unwrap_or("");
+        self.items
+            .get(&(key.into(), path.into()))
+            .map(|r| r.id.clone())
     }
     fn changes(
         &mut self,

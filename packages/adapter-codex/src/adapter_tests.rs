@@ -4,9 +4,10 @@ use qo_protocol::TurnState;
 #[test]
 fn effective_security_settings_are_all_verified() {
     let cwd = env::current_dir().unwrap();
-    let base = json!({"approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":{"type":"readOnly"},"cwd":cwd});
+    let base = json!({"thread":{"ephemeral":true},"approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":{"type":"readOnly"},"cwd":cwd});
     verify(&base, &cwd).unwrap();
     for (field, wrong) in [
+        ("thread", json!({"ephemeral":false})),
         ("approvalsReviewer", json!("auto_review")),
         ("approvalPolicy", json!("never")),
         ("sandbox", json!({"type":"workspaceWrite"})),
@@ -19,8 +20,7 @@ fn effective_security_settings_are_all_verified() {
     }
 }
 
-#[test]
-fn recorded_round_trips() {
+fn playback(name: &str) -> (Process, mpsc::Receiver<(String, HarnessEvent)>) {
     let script = r#"
 const fs=require('node:fs'), readline=require('node:readline'), assert=require('node:assert/strict');
 const rows=fs.readFileSync(process.argv[1],'utf8').trim().split('\n').map(JSON.parse);
@@ -33,6 +33,31 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     }
 });
 "#;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(format!("{name}.jsonl"));
+    let mut child = Command::new("node");
+    child
+        .args(["-e", script])
+        .arg(fixture)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let tree = Tree::spawn(child).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let process = Process::connect(
+        Arc::new(Mutex::new(tree)),
+        EventSink::new("session".into(), tx),
+        "session".into(),
+        "wire-1".into(),
+        Duration::from_secs(2),
+        2,
+    )
+    .unwrap();
+    (process, rx)
+}
+
+#[test]
+fn recorded_round_trips() {
     for (name, expected) in [
         ("normal", "started delta completed total last end"),
         (
@@ -42,26 +67,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         ("interrupt", "interrupted"),
         ("exit", "exit"),
     ] {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("fixtures")
-            .join(format!("{name}.jsonl"));
-        let mut child = Command::new("node");
-        child
-            .args(["-e", script])
-            .arg(fixture)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        let tree = Tree::spawn(child).unwrap();
-        let (tx, rx) = mpsc::channel();
-        let mut process = Process::connect(
-            Arc::new(Mutex::new(tree)),
-            EventSink::new("session".into(), tx),
-            "session".into(),
-            "wire-1".into(),
-            Duration::from_secs(2),
-            2,
-        )
-        .unwrap();
+        let (mut process, rx) = playback(name);
         process
             .start_turn(
                 "local-turn",
@@ -163,7 +169,7 @@ fn unsupported_callback_receives_an_error_and_fails_the_session() {
     let script = r#"const readline=require('node:readline'),assert=require('node:assert/strict');
 const io=readline.createInterface({input:process.stdin}); setTimeout(()=>process.exit(2),5000);
 io.on('line',line=>{const v=JSON.parse(line);
-if(v.method==='turn/start'){console.log(JSON.stringify({id:v.id,result:{turn:{id:'wire-turn'}}}));console.log(JSON.stringify({id:'callback',method:'item/commandExecution/requestApproval',params:{}}));}
+if(v.method==='turn/start'){console.log(JSON.stringify({id:v.id,result:{turn:{id:'wire-turn'}}}));console.log(JSON.stringify({id:'callback',method:'item/tool/call',params:{}}));}
 else {assert.deepEqual(v,{id:'callback',error:{code:-32601,message:'unsupported callback'}});process.exit(0);}
 });"#;
     let mut child = Command::new("node");
@@ -250,4 +256,173 @@ fn command_file_and_reroute_frames_keep_their_identity() {
         assert_eq!(files[n]["content"], changes[n]);
     }
     assert!(matches!(get(),HarnessEvent::Rerouted{model} if model=="rerouted"));
+}
+
+#[test]
+fn recorded_owner_callbacks() {
+    for (name, expected) in [
+        ("allow", "running approval confirmed completed end"),
+        ("deny", "running approval confirmed failed end"),
+        ("file", "running approval confirmed failed end"),
+        ("permission", "approval confirmed end"),
+        ("form", "approval confirmed end"),
+        ("input", "input end"),
+        ("withdraw", "running approval withdrawn interrupted"),
+        ("crash", "running approval exit"),
+    ] {
+        let (mut proc, rx) = playback(&format!("approval-{name}"));
+        proc.start_turn("local-turn", "Run the recording fixture.")
+            .unwrap();
+        let mut sequence = Vec::new();
+        let mut public_id = None;
+        let mut token = String::new();
+        loop {
+            let (_, event) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            match event {
+                HarnessEvent::Item(i) => {
+                    let v = json!(i);
+                    assert_eq!(v["turnId"], "local-turn");
+                    if v["state"] == "running" {
+                        public_id = Some(v["itemId"].as_str().unwrap().to_owned());
+                    } else {
+                        assert_eq!(public_id.as_deref(), v["itemId"].as_str());
+                    }
+                    sequence.push(v["state"].as_str().unwrap().to_owned());
+                }
+                HarnessEvent::CommandEnded { item, state, .. } => {
+                    assert_eq!(public_id.as_deref(), Some(item.as_str()));
+                    sequence.push(json!(state).as_str().unwrap().to_owned());
+                }
+                HarnessEvent::Approval {
+                    callback,
+                    turn,
+                    item,
+                    material,
+                } => {
+                    assert_eq!(turn.as_deref(), Some("local-turn"));
+                    assert_eq!(item, public_id);
+                    match material.kind {
+                        ApprovalKind::CommandExecution => {
+                            let op = material.raw.context.as_ref().unwrap();
+                            assert!(material.summary.contains(op["command"].as_str().unwrap()));
+                            assert!(material.summary.contains(op["cwd"].as_str().unwrap()));
+                        }
+                        ApprovalKind::FileChange => {
+                            let op = material.raw.context.as_ref().unwrap();
+                            assert!(
+                                material
+                                    .summary
+                                    .contains(op["changes"][0]["path"].as_str().unwrap())
+                            );
+                            assert!(material.summary.contains("example\n"));
+                        }
+                        ApprovalKind::Permissions => assert!(!proc.valid_decision(
+                            &callback,
+                            material.kind,
+                            Choice::AllowOnce,
+                            None
+                        )),
+                        ApprovalKind::Elicitation => {
+                            for invalid in [
+                                json!({"label":1}),
+                                json!({"label":"blue","extra":true}),
+                                json!({}),
+                            ] {
+                                assert!(!proc.valid_decision(
+                                    &callback,
+                                    material.kind,
+                                    Choice::AllowOnce,
+                                    invalid.as_object()
+                                ));
+                            }
+                        }
+                    }
+                    token = callback;
+                    if name == "withdraw" {
+                        proc.interrupt("local-turn").unwrap();
+                    } else {
+                        let answer = (name == "form")
+                            .then(|| json!({"label":"blue"}).as_object().unwrap().clone());
+                        let choice = if matches!(name, "allow" | "crash" | "form") {
+                            Choice::AllowOnce
+                        } else {
+                            Choice::Deny
+                        };
+                        assert!(proc.valid_decision(
+                            &token,
+                            material.kind,
+                            choice,
+                            answer.as_ref()
+                        ));
+                        proc.reply(
+                            &token,
+                            Reply::Decision {
+                                approval_id: "owner-id".into(),
+                                choice,
+                                answer,
+                            },
+                        )
+                        .unwrap();
+                    }
+                    sequence.push("approval".into());
+                }
+                HarnessEvent::Input {
+                    callback,
+                    turn,
+                    questions,
+                } => {
+                    assert_eq!(turn, "local-turn");
+                    assert_eq!(
+                        questions
+                            .iter()
+                            .map(|q| (q.id.as_str(), q.secret))
+                            .collect::<Vec<_>>(),
+                        [("color", false), ("note", true)]
+                    );
+                    proc.reply(
+                        &callback,
+                        Reply::Input(
+                            serde_json::from_value(
+                                json!({"note":{"answers":[]},"color":{"answers":["Blue"]}}),
+                            )
+                            .unwrap(),
+                        ),
+                    )
+                    .unwrap();
+                    sequence.push("input".into());
+                }
+                HarnessEvent::Withdrawn { callback } => {
+                    assert_eq!(callback, token);
+                    assert!(!proc.callback_live(&token));
+                    sequence.push("withdrawn".into());
+                }
+                HarnessEvent::DeliveryConfirmed { approval } => {
+                    assert_eq!(approval, "owner-id");
+                    sequence.push("confirmed".into());
+                }
+                HarnessEvent::TurnEnded { turn, state, .. } => {
+                    assert_eq!(turn, "local-turn");
+                    sequence.push(
+                        match state {
+                            TurnState::Completed => "end",
+                            TurnState::Interrupted => "interrupted",
+                            _ => panic!("wrong turn state"),
+                        }
+                        .into(),
+                    );
+                    break;
+                }
+                HarnessEvent::Exited => {
+                    assert_eq!(
+                        proc.tree.lock().unwrap().child().wait().unwrap().code(),
+                        Some(23)
+                    );
+                    sequence.push("exit".into());
+                    break;
+                }
+                _ => panic!("unexpected recorded event: {name}"),
+            }
+        }
+        assert_eq!(sequence.join(" "), expected, "{name}");
+    }
 }

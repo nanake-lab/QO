@@ -1,4 +1,5 @@
 use crate::{
+    callbacks::Callbacks,
     tree::Tree,
     wire::{Wire, invalid},
 };
@@ -183,6 +184,7 @@ struct Request {
 struct State {
     pending: Option<Request>,
     wire: Wire,
+    callbacks: Callbacks,
 }
 struct Process {
     tree: Arc<Mutex<Tree>>,
@@ -209,6 +211,7 @@ impl Process {
             )
         };
         let state = Arc::new(Mutex::new(State {
+            callbacks: Callbacks::default(),
             pending: None,
             wire: Wire::new(session, thread_id),
         }));
@@ -238,7 +241,9 @@ impl Process {
                         })
                     }
                 };
-                if let Some(r) = state.lock().unwrap().pending.take() {
+                let mut state = state.lock().unwrap();
+                state.callbacks = Callbacks::default();
+                if let Some(r) = state.pending.take() {
                     let _ = r.done.send(Err(io::Error::other("Codex reader stopped")));
                 }
                 let _ = sink.send(event);
@@ -273,22 +278,62 @@ impl Process {
 }
 fn frame(state: &Mutex<State>, stdin: &Input, sink: &EventSink, v: Value) -> io::Result<()> {
     if let Some(method) = v["method"].as_str() {
-        if let Some(id) = v.get("id") {
-            send(
-                stdin,
-                &json!({"id":id,"error":{"code":-32601,"message":"unsupported callback"}}),
-            )?;
-            return Err(io::Error::other("unsupported Codex callback"));
-        }
         let mut s = state.lock().unwrap();
+        if let Some(id) = v.get("id") {
+            let State {
+                wire, callbacks, ..
+            } = &mut *s;
+            return match callbacks.request(wire, sink, id, method, &v["params"], None) {
+                Ok(replies) => {
+                    for reply in replies {
+                        send(stdin, &reply)?;
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    let unsupported = e.to_string() == "unsupported Codex callback";
+                    let (code, message) = if unsupported {
+                        (-32601, "unsupported callback")
+                    } else {
+                        (-32602, "invalid callback")
+                    };
+                    send(
+                        stdin,
+                        &json!({"id":id,"error":{"code":code,"message":message}}),
+                    )?;
+                    Err(e)
+                }
+            };
+        }
         if !s.wire.thread.is_empty() {
             if method == "turn/started"
-                && let Some(local) = s.pending.as_ref().and_then(|r| r.start.clone())
+                && let Some(local) = s.pending.as_mut().and_then(|r| r.start.take())
             {
                 let remote = v["params"]["turn"]["id"].as_str().ok_or_else(invalid)?;
                 s.wire.begin(local, remote.into());
             }
-            s.wire.notify(method, &v["params"], sink)?;
+            let State {
+                wire, callbacks, ..
+            } = &mut *s;
+            let p = &v["params"];
+            if matches!(method, "turn/completed" | "item/completed") {
+                callbacks.observe(wire, sink, method, p)?;
+                wire.notify(method, p, sink)?;
+                if method == "turn/completed"
+                    && wire
+                        .turn
+                        .as_ref()
+                        .is_some_and(|(_, remote)| p["turn"]["id"] == *remote)
+                {
+                    wire.turn = None;
+                    wire.operations.clear();
+                }
+            } else {
+                wire.notify(method, p, sink)?;
+                for reply in callbacks.observe(wire, sink, method, p)? {
+                    send(stdin, &reply)?
+                }
+            }
         }
     } else {
         let mut s = state.lock().unwrap();
@@ -342,11 +387,11 @@ impl HarnessFactory for CodexFactory {
         )?;
         proc.request(
             "initialize",
-            json!({"clientInfo":{"name":"qo","version":env!("CARGO_PKG_VERSION")}}),
+            json!({"clientInfo":{"name":"qo","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
             None,
         )?;
         send(&proc.stdin, &json!({"method":"initialized"}))?;
-        let mut options = json!({"cwd":task.cwd,"approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":"read-only"});
+        let mut options = json!({"cwd":task.cwd,"ephemeral":true,"approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":"read-only"});
         if let Some(v) = &params.model {
             options["model"] = json!(v);
         }
@@ -371,6 +416,11 @@ impl HarnessFactory for CodexFactory {
     }
 }
 fn verify(r: &Value, cwd: &Path) -> io::Result<()> {
+    if r["thread"]["ephemeral"] != true {
+        return Err(io::Error::other(
+            "Codex did not start a private ephemeral thread",
+        ));
+    }
     if r["approvalPolicy"] != "untrusted"
         || r["approvalsReviewer"] != "user"
         || r["sandbox"]["type"] != "readOnly"
@@ -416,15 +466,29 @@ impl Harness for Process {
     }
     fn valid_decision(
         &self,
-        _: &str,
-        _: ApprovalKind,
-        _: Choice,
-        _: Option<&Map<String, Value>>,
+        callback: &str,
+        kind: ApprovalKind,
+        choice: Choice,
+        answer: Option<&Map<String, Value>>,
     ) -> bool {
-        false
+        self.state
+            .lock()
+            .unwrap()
+            .callbacks
+            .valid(callback, kind, choice, answer)
     }
-    fn reply(&mut self, _: &str, _: Reply) -> io::Result<()> {
-        Err(io::Error::other("unsupported Codex callback"))
+    fn callback_live(&self, token: &str) -> bool {
+        self.state.lock().unwrap().callbacks.live(token)
+    }
+    fn awaits_resolution(&self) -> bool {
+        true
+    }
+    fn reply(&mut self, token: &str, reply: Reply) -> io::Result<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .callbacks
+            .reply(token, reply, |v| send(&self.stdin, v))
     }
     fn finish(&mut self) -> io::Result<()> {
         self.stdin.lock().unwrap().take();

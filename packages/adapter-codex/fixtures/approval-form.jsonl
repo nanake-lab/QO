@@ -1,0 +1,7 @@
+{"send":{"id":3,"method":"turn/start","params":{"threadId":"wire-1","input":[{"type":"text","text":"Run the recording fixture."}]}}}
+{"recv":{"id":3,"result":{"turn":{"id":"wire-2","rootTurnId":"wire-2","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":null,"completedAt":null,"durationMs":null}}}}
+{"recv":{"method":"turn/started","params":{"threadId":"wire-1","turn":{"id":"wire-2","status":"inProgress","error":null}}}}
+{"recv":{"method":"mcpServer/elicitation/request","id":0,"params":{"threadId":"wire-1","turnId":"wire-2","serverName":"fixture","mode":"form","_meta":null,"message":"Choose a label","requestedSchema":{"type":"object","properties":{"label":{"type":"string"}},"required":["label"]}}}}
+{"send":{"id":0,"result":{"action":"accept","content":{"label":"blue"}}}}
+{"recv":{"method":"serverRequest/resolved","params":{"threadId":"wire-1","requestId":0}}}
+{"recv":{"method":"turn/completed","params":{"threadId":"wire-1","turn":{"id":"wire-2","status":"completed","error":null}}}}

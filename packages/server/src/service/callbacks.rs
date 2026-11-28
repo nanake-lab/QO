@@ -169,6 +169,13 @@ impl ServiceBackend {
                 else {
                     return Err(ErrorReason::Conflict.into());
                 };
+                if !l
+                    .processes
+                    .get(&a.session)
+                    .is_some_and(|h| h.callback_live(upstream))
+                {
+                    return Err(ErrorReason::RequestWithdrawn.into());
+                }
                 if a.state != "expired" {
                     return Err(ErrorReason::Conflict.into());
                 }
@@ -223,6 +230,9 @@ impl ServiceBackend {
                 .processes
                 .get(&a.session)
                 .ok_or(ErrorReason::RequestWithdrawn)?;
+            if !h.callback_live(&pending.upstream) {
+                return Err(ErrorReason::RequestWithdrawn.into());
+            }
             if !h.valid_decision(&pending.upstream, request.kind, p.choice, p.answer.as_ref()) {
                 return Err(ErrorReason::InvalidParams.into());
             }
@@ -234,8 +244,15 @@ impl ServiceBackend {
                 delivery: "recorded".into(),
             });
             db.put_approval(&a)?;
-            db.db
-                .execute("UPDATE callbacks SET state='resolved' WHERE id=?", [&a.id])?;
+            let next = if h.awaits_resolution() {
+                "delivering"
+            } else {
+                "resolved"
+            };
+            db.db.execute(
+                "UPDATE callbacks SET state=? WHERE id=?",
+                params![next, a.id],
+            )?;
             // A retry reconstructs delivery from the current status. The hash binds any private answer.
             db.record_reply(&key, &json!({"approvalId":a.id}))?;
             Ok((a, false))
@@ -248,15 +265,32 @@ impl ServiceBackend {
             .processes
             .get_mut(&a.session)
             .ok_or(ErrorReason::InternalError)?;
-        let sent = h
-            .reply(
-                &pending.upstream,
-                Reply::Decision {
-                    choice: p.choice,
-                    answer: p.answer.clone(),
-                },
-            )
-            .is_ok();
+        let result = h.reply(
+            &pending.upstream,
+            Reply::Decision {
+                approval_id: a.id.clone(),
+                choice: p.choice,
+                answer: p.answer.clone(),
+            },
+        );
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            // The reader retired this revision between the durable decision and the pipe write.
+            self.commit(l, |c| {
+                c.tx.db
+                    .execute("DELETE FROM receipts WHERE id=?", [&p.decision_id])?;
+                a.state = "withdrawn".into();
+                a.decision = None;
+                c.tx.put_approval(&a)?;
+                c.tx.db
+                    .execute("UPDATE callbacks SET state='withdrawn' WHERE id=?", [&a.id])?;
+                c.waiting_state(object(c.tx, Projection::Session, &a.session)?)
+            })?;
+            return Err(ErrorReason::RequestWithdrawn.into());
+        }
+        let sent = result.is_ok();
         a.decision.as_mut().unwrap().delivery = if sent { "sent" } else { "unknown" }.into();
         self.commit(l, |c| {
             c.tx.put_approval(&a)?;
@@ -302,7 +336,19 @@ impl ServiceBackend {
             .processes
             .get_mut(&s.session_id)
             .ok_or(ErrorReason::InternalError)?;
-        if h.reply(upstream, Reply::Input(p.answers)).is_err() {
+        for q in &q.questions {
+            if q.secret
+                && let Some(a) = p.answers.get(&q.id)
+            {
+                for value in &a.answers {
+                    self.secrets.remember(value);
+                }
+            }
+        }
+        if let Err(e) = h.reply(upstream, Reply::Input(p.answers)) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Err(ErrorReason::RequestWithdrawn.into());
+            }
             self.fail(l, &s.session_id, "harness_lost")?;
             return Err(ErrorReason::RequestWithdrawn.into());
         }
