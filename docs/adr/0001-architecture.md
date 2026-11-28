@@ -154,7 +154,17 @@ QO 自身的契约来自 [packages/protocol/schema](../../packages/protocol/sche
 
 子进程清空继承环境后只取存在的 PATH、PATHEXT、HOME、USERPROFILE、SystemRoot、WINDIR、COMSPEC、TEMP、TMP、TMPDIR、LANG、LC_ALL、LC_CTYPE、APPDATA、LOCALAPPDATA。服务另设专用 CODEX_HOME，凭据白名单目前只有 OPENAI_API_KEY。每个会话独占一个 JSONL 进程。Windows 用 `CreateJobObjectW`、`SetInformationJobObject` 设置 KILL_ON_JOB_CLOSE，挂起创建后调用 `AssignProcessToJobObject`，再恢复主线程。如果服务恰在分配 Job 前崩溃，挂起的子进程可能残留，此时它尚未执行用户代码。Unix 单独建进程组，终止时向整组发送 SIGKILL。Linux 在 exec 前调用 `prctl(PR_SET_PDEATHSIG, SIGKILL)` 并复核父 PID，创建线程与子进程句柄同寿命。父进程猝死时该信号只直接送给 Codex。macOS 在服务崩溃时依靠 stdin EOF。finish 先关闭 stdin，默认给 CLI 5 秒完成收尾，可调 `harnessFinishSeconds`，超时结束进程树。cancel 立即结束进程树。
 
-固定版本采用交互审批策略 `untrusted`、审批接收方 `user`、初始沙箱 `read-only`。核对 thread/start 返回的生效设置，禁用自动评审、会话放行和扩权规则。调用方不得覆盖。可继续执行哪些只读命令仍由该版本的内置可信规则决定，QO 只能转交 harness 实际发出的请求。写操作须有可核对的一次性审批与隔离边界，沙箱无法实现时终止该操作。[Codex 固定版配置](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/app-server-protocol/schema/typescript/v2)
+**读取边界（Codex 0.162.1）**　Linux 已验证强制拒读。Windows 的 unelevated 后端无法执行带拒读条目的权限档，QO 一律拒绝启动 Windows Codex 会话。服务可以启动 app-server 做无模型探测，失败就返回具体原因，状态为 `failed`，不会发送 `thread/start`。即使该固定版在 Windows 意外返回了看似正确的探测结果，适配器仍拒绝启动。[固定版 Windows 权限检查](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/sandboxing/src/windows.rs#L123-L131)
+
+专用 `CODEX_HOME/config.toml` 定义默认权限档，继承 `:read-only`，拒读 QO 的状态、运行、配置目录和专用 CLI 目录。每个会话独占一个 app-server 进程。服务给它传入独立命名的权限档和 `default_permissions` 覆盖，将该任务的 `forbiddenRoots` 与公共拒读路径合并。不同会话可以同时启动，各自的任务路径只存在于本进程的配置覆盖中。无法解析为实际目录、不能按字面表达的路径和冲突的旧沙箱配置都会报错。选进程级覆盖，是为了让启动前的探测和后续线程选中同一份档，同时避免并发改写共享文件。[权限档](https://developers.openai.com/codex/permissions) · [配置参考](https://developers.openai.com/codex/config-reference)
+
+初始化后先用 `config/read` 核对生效档及完整拒读表，再用同一 app-server 的 `command/exec` 列普通工作目录，然后逐一列受保护目录。普通对照必须真正列成功，每个受保护目录必须由已执行的探测命令报告访问被拒绝。目录丢失、命令无法启动、超时或被保护目录可列都使会话失败。通过后才发 `thread/start`，显式指定权限档，省略旧 `sandbox` 字段。返回值核对档名、继承关系、只读、无网络、cwd、临时线程及 `untrusted` / `user` 审批设置。调用方不能覆盖这些条件，QO 只转交 harness 实际发出的一次性审批。
+
+Linux（Ubuntu / WSL）上，独立 CLI 和 app-server 的无模型探测都能列普通目录，对禁用根、三个 QO 目录和独立验收登录目录逐项返回权限拒绝。真实助手在核对命令、cwd 和脚本哈希并取得一次审批后，调用只读脚本打开禁用根文件、测试用 `desktop.json` 和实际验收用 `auth.json`，三项均得到系统 `EACCES`，普通文件读回预置校验值。验收登录目录在仓库和工作目录之外，权限为 0700，验收后已登出并删除。
+
+Windows 选 `windows.sandbox = "unelevated"`，并关闭自动优先使用 MXC，以便与日常 Codex 共存。unelevated 使用当前用户的受限令牌，不能实施这里的拒读策略，网络隔离也弱于 elevated。固定版的 CLI 普通对照和受保护目录均在命令执行前失败，app-server 明确报告后端不能执行拒读，独立的线程初始化尝试同样失败。Windows 的真实助手读取没有运行。elevated 的标记和加密凭据随 `CODEX_HOME` 存放，但两个账户属于本机，全量 setup 会为已存在的同名账户重设密码。固定版没有为独立 home 指定共享凭据的受支持设置。[Windows 沙箱说明](https://developers.openai.com/codex/windows) · [标记与凭据路径](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/windows-sandbox-rs/src/setup.rs#L187-L205) · [本机账户更新](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/windows-sandbox-rs/src/setup_provisioning/sandbox_users.rs#L122-L153)
+
+首次 Windows 验收的日常环境基线包含 142 个配置和沙箱相关文件及两个账户的密码最后设置时间。独立 CLI 探测前后的快照相同。包含适配器试验的整个窗口结束时有 141 个文件，`cap_sid` 和当日沙箱日志哈希改变，`.sandbox/setup_error.json` 消失。其余文件（含日常 `config.toml`）和两项密码时间相同。采集基线前另有一次 CLI 用法查询被当作沙箱命令，并报告刷新出错。日常日志在固定版适配器测试开始前已记录两次沙箱刷新，调用的 helper 与 QO 固定版位于不同位置，二进制哈希也不同。`cap_sid` 的最后写入时间落在第一次刷新内。刷新代码会清理旧错误报告，历史快照没有保存该文件的删除时间或写入进程 ID。两次独立对照及逐项归因见本次 PR 的基线评论。
 
 默认工作目录为受管根下按 taskId 新建的目录。同一任务内的会话共用它。客户端也可声明任务独占的现有目录及 forbiddenRoots。创建时和启动每个进程前，解析实际绝对路径，跟随符号链接及 Windows junction，按平台大小写和路径分量比较。目录位于禁用根内或覆盖禁用根、与其他活动任务目录重叠、无法解析，或进入 QO 私有数据区时，拒绝启动。目录选择限制的是 cwd。进程可访问的文件范围由沙箱另行执行。
 

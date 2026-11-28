@@ -100,12 +100,15 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn codex_factory(&self, state: &Path) -> qo_adapter_codex::CodexFactory {
-        qo_adapter_codex::CodexFactory::new(
+    pub fn codex_factory(&self, dirs: [PathBuf; 3]) -> io::Result<qo_adapter_codex::CodexFactory> {
+        for dir in &dirs {
+            private_dir(dir)?;
+        }
+        Ok(qo_adapter_codex::CodexFactory::new(
             self.codex_path.clone(),
-            state,
+            dirs,
             Duration::from_secs(self.harness_finish_seconds),
-        )
+        ))
     }
 
     pub fn load() -> io::Result<Self> {

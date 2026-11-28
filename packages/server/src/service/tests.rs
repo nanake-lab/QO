@@ -593,7 +593,11 @@ fn real_codex_handshake_and_finish() {
         Store::open_in(dir.path(), &settings).unwrap(),
         &settings,
         dir.path().into(),
-        Some(Box::new(settings.codex_factory(dir.path()))),
+        Some(Box::new(
+            settings
+                .codex_factory(["run", "config", "state"].map(|name| dir.path().join(name)))
+                .unwrap(),
+        )),
     )
     .unwrap();
     let peer = Peer {
@@ -614,9 +618,19 @@ fn real_codex_handshake_and_finish() {
     let session = backend
         .call(peer, Method::SessionOpen, args.clone())
         .unwrap();
+    assert!(dir.path().join("state/codex/config.toml").is_file());
+    if cfg!(windows) {
+        assert_eq!(session["state"], "failed");
+        // Distinguish an actual rejected command/exec from the independent
+        // Windows guard after a seemingly successful set of probe replies.
+        assert_eq!(
+            session["error"],
+            "Codex session refused during directory permission check: Codex 0.162.1 Windows unelevated sandbox cannot enforce deny-read"
+        );
+        return;
+    }
     assert_eq!(session["state"], "idle", "{}", session["error"]);
     assert_eq!(session["harnessVersion"], "0.162.1");
-    assert!(dir.path().join("codex").is_dir());
     assert_eq!(
         backend.call(peer, Method::SessionFinish, args).unwrap()["state"],
         "completed"
@@ -634,7 +648,11 @@ fn configured_cli_version_mismatch_is_a_failed_session_with_both_versions() {
         Store::open_in(dir.path(), &settings).unwrap(),
         &settings,
         dir.path().into(),
-        Some(Box::new(settings.codex_factory(dir.path()))),
+        Some(Box::new(
+            settings
+                .codex_factory(["run", "config", "state"].map(|name| dir.path().join(name)))
+                .unwrap(),
+        )),
     )
     .unwrap();
     let peer = Peer {

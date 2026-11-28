@@ -4,9 +4,13 @@ use qo_protocol::TurnState;
 #[test]
 fn effective_security_settings_are_all_verified() {
     let cwd = env::current_dir().unwrap();
-    let base = json!({"thread":{"ephemeral":true},"approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":{"type":"readOnly"},"cwd":cwd});
-    verify(&base, &cwd).unwrap();
+    let base = json!({"activePermissionProfile":{"id":"qo-test","extends":":read-only"},"thread":{"ephemeral":true},"approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":{"type":"readOnly"},"cwd":cwd});
+    verify(&base, &cwd, "qo-test").unwrap();
     for (field, wrong) in [
+        (
+            "activePermissionProfile",
+            json!({"id":"other","extends":":read-only"}),
+        ),
         ("thread", json!({"ephemeral":false})),
         ("approvalsReviewer", json!("auto_review")),
         ("approvalPolicy", json!("never")),
@@ -16,7 +20,59 @@ fn effective_security_settings_are_all_verified() {
     ] {
         let mut diff = base.clone();
         diff[field] = wrong;
-        assert!(verify(&diff, &cwd).is_err(), "{field}");
+        assert!(verify(&diff, &cwd, "qo-test").is_err(), "{field}");
+    }
+}
+
+#[test]
+fn a_failed_directory_probe_never_sends_thread_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_owned();
+    let policy = Policy::new(Default::default(), &[path]).unwrap();
+    let params: SessionOpenParams =
+        serde_json::from_value(json!({"taskId":"task","sessionId":"session"})).unwrap();
+    let listed = json!({"exitCode":0,"stdout":"listed","stderr":""});
+
+    // Both an unreadable control and a successfully listed protected root stop startup.
+    for (reply, expected_calls, reason) in [
+        (
+            json!({"exitCode":1,"stdout":"","stderr":""}),
+            1,
+            "ordinary working directory",
+        ),
+        (listed.clone(), 2, "protected directory"),
+    ] {
+        let mut calls = 0;
+        let err = start_checked_thread(&policy, "control", &params, |method, _| {
+            assert_eq!(method, "command/exec");
+            calls += 1;
+            Ok(reply.clone())
+        })
+        .unwrap_err();
+        assert_eq!(calls, expected_calls);
+        assert!(err.to_string().contains(reason));
+    }
+
+    let mut calls = 0;
+    let result = start_checked_thread(&policy, "control", &params, |method, args| {
+        calls += 1;
+        match (calls, method) {
+            (1, "command/exec") => Ok(listed.clone()),
+            (2, "command/exec") => Ok(json!({"exitCode":77,"stdout":"denied","stderr":""})),
+            (3, "thread/start") => {
+                assert_eq!(args["permissions"], policy.name);
+                assert!(args.get("sandbox").is_none());
+                Ok(json!({}))
+            }
+            _ => panic!("unexpected RPC {method}"),
+        }
+    });
+    if cfg!(windows) {
+        assert_eq!(calls, 2);
+        assert_eq!(result.unwrap_err().to_string(), WINDOWS_DENY_READ_ERROR);
+    } else {
+        assert_eq!(calls, 3);
+        result.unwrap();
     }
 }
 

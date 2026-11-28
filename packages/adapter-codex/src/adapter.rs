@@ -1,5 +1,6 @@
 use crate::{
     callbacks::Callbacks,
+    permissions::{Policy, configure_home},
     tree::Tree,
     wire::{Wire, invalid},
 };
@@ -18,6 +19,8 @@ use std::{
 
 // Bound a stalled version query or missing local RPC reply, independently of model turn duration.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const WINDOWS_DENY_READ_ERROR: &str =
+    "Codex 0.162.1 Windows unelevated sandbox cannot enforce deny-read";
 const SYSTEM_ENV: &[&str] = &[
     "PATH",
     "PATHEXT",
@@ -37,20 +40,24 @@ const SYSTEM_ENV: &[&str] = &[
 ];
 const CREDENTIALS: &[&str] = &["OPENAI_API_KEY"];
 pub struct CodexFactory {
+    private: [PathBuf; 3],
+    config_lock: Mutex<()>,
     credentials: Vec<(&'static str, String)>,
     executable: PathBuf,
     home: PathBuf,
     finish: Duration,
 }
 impl CodexFactory {
-    pub fn new(executable: PathBuf, state: &Path, finish: Duration) -> Self {
+    pub fn new(executable: PathBuf, private: [PathBuf; 3], finish: Duration) -> Self {
         Self {
             credentials: CREDENTIALS
                 .iter()
                 .filter_map(|&key| env::var(key).ok().map(|value| (key, value)))
                 .collect(),
             executable,
-            home: state.join("codex"),
+            home: private[2].join("codex"),
+            private,
+            config_lock: Mutex::new(()),
             finish,
         }
     }
@@ -77,7 +84,7 @@ impl CodexFactory {
     fn spawn(
         &self,
         executable: &Path,
-        args: &[&str],
+        args: &[impl AsRef<std::ffi::OsStr>],
         task: &Task,
         events: &EventSink,
     ) -> io::Result<Arc<Mutex<Tree>>> {
@@ -342,7 +349,14 @@ fn frame(state: &Mutex<State>, stdin: &Input, sink: &EventSink, v: Value) -> io:
             return Err(invalid());
         }
         if v.get("error").is_some() {
-            let _ = req.done.send(Err(io::Error::other("Codex rejected RPC")));
+            let msg = v["error"]["message"].as_str().unwrap_or("");
+            let reason =
+                if msg.contains("unelevated restricted-token sandbox cannot enforce deny-read") {
+                    WINDOWS_DENY_READ_ERROR
+                } else {
+                    "Codex rejected RPC"
+                };
+            let _ = req.done.send(Err(io::Error::other(reason)));
         } else {
             let r = v.get("result").ok_or_else(invalid)?;
             if let Some(local) = req.start {
@@ -374,9 +388,19 @@ impl HarnessFactory for CodexFactory {
     ) -> io::Result<Started> {
         self.register_secrets(&sink.secrets);
         fs::create_dir_all(&self.home)?;
+        if fs::canonicalize(&self.home)? != fs::canonicalize(&self.private[2])?.join("codex") {
+            return Err(io::Error::other(
+                "QO CODEX_HOME must be inside its private state directory",
+            ));
+        }
         let executable = self.executable()?;
         let version = self.version(&executable, task, &sink)?;
-        let tree = self.spawn(&executable, &["app-server"], task, &sink)?;
+        let private = {
+            let _guard = self.config_lock.lock().unwrap();
+            configure_home(&self.home, &self.private)?
+        };
+        let policy = Policy::new(private, &task.forbidden_roots)?;
+        let tree = self.spawn(&executable, &policy.args(), task, &sink)?;
         let mut proc = Process::connect(
             tree,
             sink,
@@ -391,18 +415,16 @@ impl HarnessFactory for CodexFactory {
             None,
         )?;
         send(&proc.stdin, &json!({"method":"initialized"}))?;
-        let mut options = json!({"cwd":task.cwd,"ephemeral":true,"approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":"read-only"});
-        if let Some(v) = &params.model {
-            options["model"] = json!(v);
-        }
-        if let Some(v) = &params.reasoning_effort {
-            options["config"] = json!({"model_reasoning_effort":v});
-        }
-        if let Some(v) = &params.service_tier {
-            options["serviceTier"] = json!(v);
-        }
-        let r = proc.request("thread/start", options, None)?;
-        verify(&r, Path::new(&task.cwd))?;
+        let config = proc.request(
+            "config/read",
+            json!({"cwd":task.cwd,"includeLayers":false}),
+            None,
+        )?;
+        policy.check_config(&config["config"])?;
+        let r = start_checked_thread(&policy, &task.cwd, params, |method, query| {
+            proc.request(method, query, None)
+        })?;
+        verify(&r, Path::new(&task.cwd), &policy.name)?;
         proc.state.lock().unwrap().wire.thread =
             r["thread"]["id"].as_str().ok_or_else(invalid)?.into();
         let setting = |key: &str| r[key].as_str().map(str::to_owned);
@@ -415,13 +437,47 @@ impl HarnessFactory for CodexFactory {
         })
     }
 }
-fn verify(r: &Value, cwd: &Path) -> io::Result<()> {
+// Keep the probe and thread creation on the same app-server and in this order.
+fn start_checked_thread(
+    policy: &Policy,
+    cwd: &str,
+    params: &SessionOpenParams,
+    mut rpc: impl FnMut(&str, Value) -> io::Result<Value>,
+) -> io::Result<Value> {
+    policy
+        .probe(cwd, |query| rpc("command/exec", query))
+        .map_err(|err| {
+            io::Error::other(format!(
+                "Codex session refused during directory permission check: {err}"
+            ))
+        })?;
+    // The pinned restricted-token backend cannot enforce deny-read. Even a
+    // plausible set of probe replies cannot enable Windows sessions on this pin.
+    if cfg!(windows) {
+        return Err(io::Error::other(WINDOWS_DENY_READ_ERROR));
+    }
+    let mut options = json!({"cwd":cwd,"ephemeral":true,"approvalPolicy":"untrusted","approvalsReviewer":"user","permissions":policy.name});
+    if let Some(v) = &params.model {
+        options["model"] = json!(v);
+    }
+    if let Some(v) = &params.reasoning_effort {
+        options["config"] = json!({"model_reasoning_effort":v});
+    }
+    if let Some(v) = &params.service_tier {
+        options["serviceTier"] = json!(v);
+    }
+    rpc("thread/start", options)
+}
+
+fn verify(r: &Value, cwd: &Path, profile: &str) -> io::Result<()> {
     if r["thread"]["ephemeral"] != true {
         return Err(io::Error::other(
             "Codex did not start a private ephemeral thread",
         ));
     }
-    if r["approvalPolicy"] != "untrusted"
+    if r["activePermissionProfile"]["id"] != profile
+        || r["activePermissionProfile"]["extends"] != ":read-only"
+        || r["approvalPolicy"] != "untrusted"
         || r["approvalsReviewer"] != "user"
         || r["sandbox"]["type"] != "readOnly"
         || !matches!(
