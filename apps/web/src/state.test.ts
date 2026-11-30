@@ -94,6 +94,7 @@ function makeApproval(
   overrides: Partial<ApprovalRequest> = {},
 ): ApprovalRequest {
   return {
+    outsideSandbox: false,
     approvalId: APPROVAL1,
     taskId: T1,
     sessionId: S1,

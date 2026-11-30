@@ -7,8 +7,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
-tempfile = "=3.27.0"
-toml_edit = "=0.25.21"
 jsonschema = { version = "=0.63.2", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

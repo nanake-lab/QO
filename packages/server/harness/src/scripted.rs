@@ -36,6 +36,7 @@ enum Step {
         output: String,
         #[serde(default)]
         approval: bool,
+        reason: Option<String>,
     },
     File {
         file: String,
@@ -80,6 +81,7 @@ fn script(input: &str) -> Vec<Step> {
     serde_json::from_str(scripts!(
         "approval",
         "approval-twice",
+        "sandbox-retry",
         "file-approval",
         "input",
         "reroute",
@@ -98,13 +100,14 @@ impl HarnessFactory for Scripted {
     fn name(&self) -> &str {
         "mock"
     }
-    fn start(&self, _: &Task, p: &SessionOpenParams, events: EventSink) -> io::Result<Started> {
+    fn start(&self, task: &Task, p: &SessionOpenParams, events: EventSink) -> io::Result<Started> {
         Ok(Started {
             version: env!("CARGO_PKG_VERSION").into(),
             model: p.model.clone(),
             reasoning_effort: p.reasoning_effort.clone(),
             service_tier: p.service_tier.clone(),
             process: Box::new(Process {
+                cwd: task.cwd.clone(),
                 model: Arc::new(Mutex::new(p.model.clone())),
                 events,
                 options: p.clone(),
@@ -120,6 +123,7 @@ struct Response {
     accepted: Sender<()>,
 }
 struct Process {
+    cwd: String,
     model: Arc<Mutex<Option<String>>>,
     events: EventSink,
     options: SessionOpenParams,
@@ -130,6 +134,7 @@ impl Harness for Process {
     fn start_turn(&mut self, turn: &str, input: &str) -> io::Result<()> {
         let (tx, rx) = mpsc::channel();
         let playback = Playback {
+            cwd: self.cwd.clone(),
             model: self.model.clone(),
             turn: turn.into(),
             events: self.events.clone(),
@@ -198,6 +203,7 @@ fn stopped() -> io::Error {
     io::Error::other("script stopped")
 }
 struct Playback {
+    cwd: String,
     model: Arc<Mutex<Option<String>>>,
     turn: Id,
     events: EventSink,
@@ -239,16 +245,32 @@ impl Playback {
         mut item: serde_json::Value,
         approval: bool,
         output: Option<String>,
+        reason: Option<String>,
     ) -> io::Result<()> {
         self.changed(&item)?;
         if approval {
+            let outside_sandbox =
+                reason.as_deref() == Some("command failed; retry without sandbox?");
             let (kind, method, params, summary) = if output.is_some() {
                 let cmd = item["content"]["command"].as_str().unwrap();
+                let mut params = json!({"command":cmd});
+                let summary = if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+                    params["reason"] = json!(reason);
+                    params["cwd"] = json!(self.cwd);
+                    let warning = if outside_sandbox {
+                        "将在沙箱外执行\n"
+                    } else {
+                        ""
+                    };
+                    format!("{warning}{cmd}\ncwd: {}\n原因：{reason}", self.cwd)
+                } else {
+                    cmd.to_owned()
+                };
                 (
                     ApprovalKind::CommandExecution,
                     "item/commandExecution/requestApproval",
-                    json!({"command":cmd}),
-                    cmd.to_owned(),
+                    params,
+                    summary,
                 )
             } else {
                 let content = item["content"].clone();
@@ -271,6 +293,7 @@ impl Playback {
                 item: Some(item["itemId"].as_str().unwrap().into()),
                 material: Material {
                     kind,
+                    outside_sandbox,
                     raw: RawRequest {
                         method: method.into(),
                         params: params.as_object().unwrap().clone(),
@@ -331,10 +354,12 @@ impl Playback {
                     command,
                     output,
                     approval,
+                    reason,
                 } => self.operation(
                     self.item("command_execution", json!({"command":command,"output":""})),
                     approval,
                     Some(output),
+                    reason,
                 )?,
                 Step::File {
                     file,
@@ -343,6 +368,7 @@ impl Playback {
                 } => self.operation(
                     self.item("file_change", json!({"path":file,"diff":diff})),
                     approval,
+                    None,
                     None,
                 )?,
                 Step::Input { questions } => {

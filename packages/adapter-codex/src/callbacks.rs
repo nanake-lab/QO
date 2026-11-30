@@ -11,6 +11,9 @@ use std::{
 };
 use uuid::Uuid;
 
+// Codex 0.162.1, build_denial_reason_from_output. Recheck on every CLI upgrade.
+const OUTSIDE_SANDBOX_REASON: &str = "command failed; retry without sandbox?";
+
 enum Response {
     Review {
         kind: ApprovalKind,
@@ -235,7 +238,7 @@ impl Callbacks {
         }
         let cached = item_key(p).and_then(|k| wire.operations.get(k));
         let mut operation = None;
-        let (response, summary) = match method {
+        let (response, mut summary) = match method {
             Method::CommandExecutionRequestApproval | Method::ExecCommandApproval => {
                 let legacy = method == Method::ExecCommandApproval;
                 let (cmd, cwd, once) = if legacy {
@@ -360,6 +363,17 @@ impl Callbacks {
                 questions: questions.clone(),
             },
             _ => {
+                let reason = p["reason"].as_str().filter(|s| !s.is_empty());
+                let kind = response.kind().unwrap();
+                let outside_sandbox = kind == ApprovalKind::CommandExecution
+                    && reason == Some(OUTSIDE_SANDBOX_REASON);
+                if outside_sandbox {
+                    summary.insert_str(0, "将在沙箱外执行\n");
+                }
+                if let Some(reason) = reason {
+                    summary.push_str("\n原因：");
+                    summary.push_str(reason);
+                }
                 let item = if let Some(op) = &operation {
                     let k = item_key(p).ok_or_else(invalid)?;
                     if wire.operations.get(k) == Some(op)
@@ -382,7 +396,8 @@ impl Callbacks {
                     turn,
                     item,
                     material: Material {
-                        kind: response.kind().unwrap(),
+                        kind,
+                        outside_sandbox,
                         raw: RawRequest {
                             method: name.into(),
                             params: p.as_object().ok_or_else(invalid)?.clone(),
@@ -525,6 +540,72 @@ impl Callbacks {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn only_the_pinned_command_retry_marks_execution_outside_the_sandbox() {
+        // Independent wire literal from 0.162.1. Recheck the upstream callback on CLI upgrade.
+        const RETRY: &str = "command failed; retry without sandbox?";
+        let command = json!({"threadId":"thread","turnId":"remote","itemId":"cmd","command":"echo ok","cwd":"/work","startedAtMs":1});
+        let patch = json!({"conversationId":"thread","callId":"patch","fileChanges":{"x":{"type":"add","content":"example"}}});
+        for (method, mut params, reason, outside) in [
+            (
+                "item/commandExecution/requestApproval",
+                command.clone(),
+                Some(RETRY),
+                true,
+            ),
+            (
+                "item/commandExecution/requestApproval",
+                command.clone(),
+                Some("command failed; retry without sandbox? "),
+                false,
+            ),
+            (
+                "item/commandExecution/requestApproval",
+                command.clone(),
+                Some(""),
+                false,
+            ),
+            (
+                "item/commandExecution/requestApproval",
+                command,
+                None,
+                false,
+            ),
+            ("applyPatchApproval", patch, Some(RETRY), false),
+        ] {
+            if let Some(reason) = reason {
+                params["reason"] = json!(reason);
+            }
+            let mut wire = Wire::new("session".into(), "thread".into());
+            wire.begin("local".into(), "remote".into());
+            let (tx, rx) = mpsc::channel();
+            let sink = EventSink::new("session".into(), tx);
+            Callbacks::default()
+                .request(&mut wire, &sink, &json!(1), method, &params, None)
+                .unwrap();
+            let material = rx
+                .try_iter()
+                .find_map(|(_, event)| match event {
+                    HarnessEvent::Approval { material, .. } => Some(material),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(material.outside_sandbox, outside);
+            assert_eq!(material.summary.starts_with("将在沙箱外执行\n"), outside);
+            if method == "item/commandExecution/requestApproval" {
+                let mut expected = String::new();
+                if outside {
+                    expected.push_str("将在沙箱外执行\n");
+                }
+                expected.push_str("echo ok\ncwd: /work");
+                if let Some(reason) = reason.filter(|s| !s.is_empty()) {
+                    expected.push_str(&format!("\n原因：{reason}"));
+                }
+                assert_eq!(material.summary, expected);
+            }
+        }
+    }
 
     #[test]
     fn revised_patch_requires_fresh_consent() {

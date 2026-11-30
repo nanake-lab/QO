@@ -68,6 +68,7 @@ pub enum Reply {
 
 pub struct Material {
     pub kind: ApprovalKind,
+    pub outside_sandbox: bool,
     pub raw: RawRequest,
     pub summary: String,
 }

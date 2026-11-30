@@ -19,6 +19,7 @@ pub fn private_decisions_and_single_use(target: &dyn Target) {
     let first = owner.notice("approval.requested");
     let get = lookup(&first);
     assert_eq!(first["state"], "pending");
+    assert_eq!(first["outsideSandbox"], false);
     let mut allow = decision(&first, "allow_once");
     observer.reject("approval.get", get.clone(), "forbidden");
     observer.reject("approval.decide", allow.clone(), "forbidden");
@@ -106,6 +107,40 @@ pub fn private_decisions_and_single_use(target: &dyn Target) {
             assert_eq!(status["decision"][key], d[key]);
         }
     }
+}
+
+pub fn sandbox_retry(target: &dyn Target) {
+    let s = Instance::start(target, Default::default());
+    let mut owner = s.native();
+    let task = native_task(&s, &mut owner);
+    let session = id();
+    owner.call("session.open", json!({"taskId":task,"sessionId":session}));
+    start(&mut owner, &session, "sandbox-retry");
+    let request = owner.notice("approval.requested");
+    assert_eq!(request["outsideSandbox"], true);
+    assert_eq!(
+        request["raw"]["params"]["reason"],
+        "command failed; retry without sandbox?"
+    );
+    let params = &request["raw"]["params"];
+    assert_eq!(
+        request["summary"],
+        format!(
+            "将在沙箱外执行\n{}\ncwd: {}\n原因：command failed; retry without sandbox?",
+            params["command"].as_str().unwrap(),
+            params["cwd"].as_str().unwrap()
+        )
+    );
+
+    let mut altered: qo_protocol::ApprovalRequest =
+        serde_json::from_value(request.clone()).unwrap();
+    altered.outside_sandbox = false;
+    let mut vote = decision(&request, "deny");
+    vote["digest"] = json!(qo_protocol::approval_digest(&altered));
+    assert_ne!(vote["digest"], request["digest"]);
+    owner.reject("approval.decide", vote, "digest_mismatch");
+    let denied = owner.call("approval.decide", decision(&request, "deny"));
+    assert_eq!(denied["delivery"], "sent");
 }
 
 pub fn expiry_and_renewal(target: &dyn Target) {

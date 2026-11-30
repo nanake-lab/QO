@@ -371,6 +371,9 @@
         "kind": {
           "$ref": "#/definitions/ApprovalKind"
         },
+        "outsideSandbox": {
+          "type": "boolean"
+        },
         "raw": {
           "$ref": "#/definitions/RawRequest"
         },
@@ -393,6 +396,7 @@
         "taskId",
         "sessionId",
         "kind",
+        "outsideSandbox",
         "raw",
         "summary",
         "digest",
@@ -1426,6 +1430,9 @@
         "kind": {
           "$ref": "#/definitions/ApprovalKind"
         },
+        "outsideSandbox": {
+          "type": "boolean"
+        },
         "raw": {
           "$ref": "#/definitions/RawRequest"
         },
@@ -1442,6 +1449,7 @@
         "taskId",
         "sessionId",
         "kind",
+        "outsideSandbox",
         "raw",
         "summary",
         "expiresAt"

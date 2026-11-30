@@ -34,7 +34,7 @@ QO 的 Rust 服务在本机后台运行，独占它启动的编程助手。Tauri
 | Session 会话 | sessionId、taskId、harness、harnessVersion、model?、reasoningEffort?、serviceTier?、state、error?、createdAt、cancelledBy?、endedAt? | 客户端生成 sessionId。harnessVersion 在 starting 时为 unavailable，握手成功后为核对过的 CLI 版本（mock 为 crate 版本）。model、reasoningEffort、serviceTier 取上游在 thread/start 返回的生效值，未报告的字段省略。上游报告 model/rerouted 时更新 Session 并发 session.changed。starting → idle。开始轮次进入 running。需要输入或审批时进入 waiting_input 或 waiting_approval。处理后回到相应等待态或 running。轮次结束回 idle，显式结束空闲会话成为 completed。启动或执行故障可成为 failed。显式取消可从任何非终态进入 cancelled。此时必须记录 cancelledBy（外部创建者为 owner，内置界面为 ui）。session.changed 向所有观察者公布该值。 |
 | Turn 轮次 | turnId、sessionId、input、state、startedAt、endedAt? | 客户端生成 turnId，每次追加另生成 appendId。同一会话同时只有一个 active 轮次。running → completed / interrupted / failed。等待期间轮次仍为 running。追加指令属于同一轮。 |
 | Item 条目 | itemId、turnId、kind、state、content、startedAt、endedAt? | assistant_message 累积文本。command_execution 记录命令、输出和可用的退出码。file_change 记录路径与变更。running → completed / failed / interrupted。一次性条目可直接以终态产生。 |
-| ApprovalRequest 审批请求 | approvalId、taskId、sessionId、turnId?、itemId?、kind、raw、summary、digest、expiresAt、state | 新请求为 pending，只接受一份决定。可进入 decided、expired 或 withdrawn。续期发新 ID。私有载荷的可见性见第 5 节。 |
+| ApprovalRequest 审批请求 | approvalId、taskId、sessionId、turnId?、itemId?、kind、raw、summary、outsideSandbox、digest、expiresAt、state | 新请求为 pending，只接受一份决定。可进入 decided、expired 或 withdrawn。续期发新 ID。私有载荷的可见性见第 5 节。 |
 | ApprovalDecision 审批决定 | decisionId、approvalId、digest、choice、answer?、decidedAt、delivery | 创建方为每次决定生成 decisionId，choice 为 allow_once 或 deny。征询类请求可带所有者明确填写且符合请求表单的回答。服务持久化后 delivery 为 recorded，交付后为 sent，无法确认则为 unknown，不重放授权。 |
 | ApprovalStatus 审批状态 | approvalId、taskId、sessionId、kind、state、expiresAt、digest、decision? | 所有者可查询任务整个存续期内的记录，包括关闭后。已有决定时提供 decisionId、choice、decidedAt、delivery。 |
 | Usage 用量 | sessionId、turnId?、model?、reasoningEffort?、serviceTier?、source、counts、observedAt | 只读快照，以来源、会话及其统计维度为键，同一键由新快照替换。缺失的计数为 null，已知的零写为十进制字符串 `"0"`。缺失的统计维度可省略。观察样本的唯一 ID 为对应事件游标。 |
@@ -154,19 +154,15 @@ QO 自身的契约来自 [packages/protocol/schema](../../packages/protocol/sche
 
 子进程清空继承环境后只取存在的 PATH、PATHEXT、HOME、USERPROFILE、SystemRoot、WINDIR、COMSPEC、TEMP、TMP、TMPDIR、LANG、LC_ALL、LC_CTYPE、APPDATA、LOCALAPPDATA。服务另设专用 CODEX_HOME，凭据白名单目前只有 OPENAI_API_KEY。每个会话独占一个 JSONL 进程。Windows 用 `CreateJobObjectW`、`SetInformationJobObject` 设置 KILL_ON_JOB_CLOSE，挂起创建后调用 `AssignProcessToJobObject`，再恢复主线程。如果服务恰在分配 Job 前崩溃，挂起的子进程可能残留，此时它尚未执行用户代码。Unix 单独建进程组，终止时向整组发送 SIGKILL。Linux 在 exec 前调用 `prctl(PR_SET_PDEATHSIG, SIGKILL)` 并复核父 PID，创建线程与子进程句柄同寿命。父进程猝死时该信号只直接送给 Codex。macOS 在服务崩溃时依靠 stdin EOF。finish 先关闭 stdin，默认给 CLI 5 秒完成收尾，可调 `harnessFinishSeconds`，超时结束进程树。cancel 立即结束进程树。
 
-**读取边界（Codex 0.162.1）**　Linux 已验证强制拒读。Windows 的 unelevated 后端无法执行带拒读条目的权限档，QO 一律拒绝启动 Windows Codex 会话。服务可以启动 app-server 做无模型探测，失败就返回具体原因，状态为 `failed`，不会发送 `thread/start`。即使该固定版在 Windows 意外返回了看似正确的探测结果，适配器仍拒绝启动。[固定版 Windows 权限检查](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/sandboxing/src/windows.rs#L123-L131) · [两平台验收](https://github.com/nanake-lab/QO/pull/14#issuecomment-7243493621) · [Windows 基线与对照](https://github.com/nanake-lab/QO/pull/14#issuecomment-7243494523)
+**禁用根不挡读取。** QO 不拦助手读文件。需要让助手绝对读不到某份数据时，由数据的主人用不同的系统账户隔离。禁用根和 QO 的状态、配置、运行目录都不能用作工作目录。
 
-专用 `CODEX_HOME/config.toml` 定义默认权限档，继承 `:read-only`，拒读 QO 的状态、运行、配置目录和专用 CLI 目录。每个会话独占一个 app-server 进程。服务给它传入独立命名的权限档和 `default_permissions` 覆盖，将该任务的 `forbiddenRoots` 与公共拒读路径合并。不同会话可以同时启动，各自的任务路径只存在于本进程的配置覆盖中。无法解析为实际目录、不能按字面表达的路径和冲突的旧沙箱配置都会报错。选进程级覆盖，是为了让启动前的探测和后续线程选中同一份档，同时避免并发改写共享文件。[权限档](https://developers.openai.com/codex/permissions) · [配置参考](https://developers.openai.com/codex/config-reference)
+默认工作目录位于受管根下，以 taskId 命名，同一任务内的会话共用。客户端也可声明任务独占的现有目录及 forbiddenRoots。创建任务和启动每个进程前，解析实际绝对路径，跟随符号链接及 Windows junction，按平台大小写和路径分量比较。目录位于禁用根内或覆盖禁用根、与其他活动任务目录重叠、无法解析，或进入 QO 私有数据区时，拒绝启动。
 
-每个会话的权限档都包含 QO 公共档对私有目录的拒读条目，因此固定版会将模型的提权请求（`RequireEscalated`）降回默认沙箱，沙箱拒绝后也不会提出无沙箱重试。[固定版提权处理](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/sandboxing.rs#L293-L313) · [固定版重试判断](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/orchestrator.rs#L461-L470)
+写操作要由任务创建者一次性批准。QO 以只读沙箱启动临时线程，核对 cwd、只读、无网络以及 `untrusted` / `user` 审批设置。禁用自动评审、会话放行和扩权规则。可继续执行哪些只读命令由固定版的内置可信规则决定，QO 只转交 harness 实际发出的请求。
 
-初始化后先用 `config/read` 核对生效档及完整拒读表，再用同一 app-server 的 `command/exec` 列普通工作目录，然后逐一列受保护目录。普通对照必须真正列成功，每个受保护目录必须由已执行的探测命令报告访问被拒绝。目录丢失、命令无法启动、超时或被保护目录可列都使会话失败。通过后才发 `thread/start`，显式指定权限档，省略旧 `sandbox` 字段。返回值核对档名、继承关系、只读、无网络、cwd、临时线程及 `untrusted` / `user` 审批设置。调用方不能覆盖这些条件。
+Codex 0.162.1 在命令被只读沙箱拒绝后，可以发出原因恰为 `command failed; retry without sandbox?` 的命令审批。QO 将这类请求的 `outsideSandbox` 设为 true，计入摘要，在首行显示「将在沙箱外执行」并附上原始原因。创建者批准后，该命令在沙箱外执行。对于此前已经批准的命令，固定版可以跳过第二次询问，所以这个标记只识别实际收到的重试审批。[原因与审批分支](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/orchestrator.rs#L471-L511) · [已批准命令的判断](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/sandboxing.rs#L333-L339) · [重试的沙箱选择与执行](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/orchestrator.rs#L514-L560)
 
-禁用自动评审、会话放行和扩权规则。可继续执行哪些只读命令仍由该版本的内置可信规则决定，QO 只能转交 harness 实际发出的请求。写操作须有可核对的一次性审批与隔离边界，沙箱无法实现时终止该操作。
-
-Windows 选 `windows.sandbox = "unelevated"`，并关闭自动优先使用 MXC，以便与日常 Codex 共存。unelevated 使用当前用户的受限令牌，不能实施这里的拒读策略，网络隔离也弱于 elevated。固定版的 CLI 普通对照和受保护目录均在命令执行前失败，app-server 明确报告后端不能执行拒读，独立的线程初始化尝试同样失败。Windows 的真实助手读取没有运行。elevated 的标记和加密凭据随 `CODEX_HOME` 存放，但两个账户属于本机，全量 setup 会为已存在的同名账户重设密码。固定版没有为独立 home 指定共享凭据的受支持设置。[Windows 沙箱说明](https://developers.openai.com/codex/windows) · [标记与凭据路径](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/windows-sandbox-rs/src/setup.rs#L187-L205) · [本机账户更新](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/windows-sandbox-rs/src/setup_provisioning/sandbox_users.rs#L122-L153)
-
-默认工作目录为受管根下按 taskId 新建的目录。同一任务内的会话共用它。客户端也可声明任务独占的现有目录及 forbiddenRoots。创建时和启动每个进程前，解析实际绝对路径，跟随符号链接及 Windows junction，按平台大小写和路径分量比较。目录位于禁用根内或覆盖禁用根、与其他活动任务目录重叠、无法解析，或进入 QO 私有数据区时，拒绝启动。目录选择限制的是 cwd。进程可访问的文件范围由沙箱另行执行。
+Windows 为 app-server 指定 `windows.sandbox="unelevated"` 和 `features.prefer_mxc=false`。这个后端的「断网」依赖代理环境变量，本机地址列在 `NO_PROXY` 中，助手仍可连接本机的 QO 服务。QO-02 6/7 加入连接检查之前，Windows 上的 Codex 会话暂不启动。[固定版代理设置](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/windows-sandbox-rs/src/env.rs#L125-L139)
 
 ## 8. 存储与恢复
 

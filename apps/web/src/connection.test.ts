@@ -174,6 +174,7 @@ function sampleSnapshot(cursor: string, taskName = "初始任务"): StateGetResu
 
 function sampleApproval(): ApprovalRequest {
   return {
+    outsideSandbox: false,
     approvalId: APPROVAL1,
     taskId: T1,
     sessionId: S1,

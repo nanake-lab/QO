@@ -130,6 +130,7 @@ export interface ApprovalRequest {
   turnId?: Id;
   itemId?: Id;
   kind: ApprovalKind;
+  outsideSandbox: boolean;
   raw: RawRequest;
   summary: string;
   digest: Digest;
@@ -445,6 +446,7 @@ export interface ApprovalDigestInput {
   turnId?: Id;
   itemId?: Id;
   kind: ApprovalKind;
+  outsideSandbox: boolean;
   raw: RawRequest;
   summary: string;
   expiresAt: Timestamp;

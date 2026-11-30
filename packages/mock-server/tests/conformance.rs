@@ -48,6 +48,10 @@ mod events {
 mod approvals {
     use super::TARGET;
     #[test]
+    fn sandbox_retry() {
+        qo_conformance::approvals::sandbox_retry(&TARGET);
+    }
+    #[test]
     fn private_decisions_and_single_use() {
         qo_conformance::approvals::private_decisions_and_single_use(&TARGET);
     }

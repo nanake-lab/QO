@@ -3,6 +3,7 @@
   "taskId": "00000000-0000-4000-8000-000000000001",
   "sessionId": "00000000-0000-4000-8000-000000000002",
   "kind": "file_change",
+  "outsideSandbox": false,
   "raw": {
     "method": "item/fileChange/requestApproval",
     "params": {},
@@ -12,7 +13,7 @@
     }
   },
   "summary": "Update demo.txt",
-  "digest": "81ed170109778cf972a8c788ed200dba185693f577a30b084dcac612b3b9ea73",
+  "digest": "9912840b6db9bd741d6533e943ce0fc20cc0fb1c03d39e7b0d859ae9bec42284",
   "expiresAt": "2026-11-27T08:00:00Z",
   "state": "pending"
 }
