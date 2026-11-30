@@ -4,10 +4,11 @@ use crate::{Backend, Notifications, Peer, Role, RpcResult, Settings};
 use axum::{
     Json, Router,
     extract::{
-        State, WebSocketUpgrade,
+        ConnectInfo, Request as HttpRequest, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -24,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 use std::{
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -33,6 +35,32 @@ use tokio::sync::{mpsc, watch};
 #[cfg(feature = "embedded-web")]
 static WEB: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../apps/web/dist");
 const COOKIE: &str = "qo_session";
+
+// The listener supplies both endpoints. Do the OS lookup before consuming a code or upgrading.
+async fn check_peer(
+    State(local): State<SocketAddr>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    request: HttpRequest,
+    next: Next,
+) -> Response {
+    #[cfg(target_os = "linux")]
+    use crate::linux_peer::allowed;
+    #[cfg(windows)]
+    use qo_adapter_codex::windows_peer_allowed as allowed;
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn allowed(_: SocketAddr, _: SocketAddr) -> io::Result<bool> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    if matches!(
+        tokio::task::spawn_blocking(move || allowed(local, remote)).await,
+        Ok(Ok(true))
+    ) {
+        next.run(request).await
+    } else {
+        eprintln!("QO denied a local client connection");
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
 
 #[derive(Clone)]
 struct Service {
@@ -388,7 +416,8 @@ pub(crate) async fn serve_locked(
     let listener = TcpListener::bind(("127.0.0.1", settings.port))
         .await
         .map_err(|e| io::Error::new(e.kind(), format!("bind 127.0.0.1:{}: {e}", settings.port)))?;
-    let port = listener.local_addr()?.port();
+    let local = listener.local_addr()?;
+    let port = local.port();
     let endpoint = Endpoint {
         port,
         token: secret()?,
@@ -418,9 +447,14 @@ pub(crate) async fn serve_locked(
     let app = Router::new()
         .route("/auth/exchange", post(exchange))
         .route("/rpc", get(upgrade))
+        .route_layer(middleware::from_fn_with_state(local, check_peer))
         .fallback(get(static_file))
         .with_state(service);
-    axum::serve(listener, app).await
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 #[cfg(test)]

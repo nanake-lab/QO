@@ -386,11 +386,6 @@ impl HarnessFactory for CodexFactory {
         fs::create_dir_all(&self.home)?;
         let executable = self.executable()?;
         let version = self.version(&executable, task, &sink)?;
-        if cfg!(windows) {
-            return Err(io::Error::other(
-                "Windows Codex sessions are disabled until QO-02 6/7 adds the connection check",
-            ));
-        }
         let tree = self.spawn(&executable, APP_SERVER_ARGS, task, &sink)?;
         let mut proc = Process::connect(
             tree,

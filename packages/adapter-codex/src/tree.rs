@@ -7,7 +7,7 @@ pub struct Tree {
     child: Child,
     killed: bool,
     #[cfg(target_os = "linux")]
-    _parent_thread: std::sync::mpsc::Sender<()>,
+    supervisor: super::linux_tree::Supervisor,
     #[cfg(windows)]
     _job: std::os::windows::io::OwnedHandle,
 }
@@ -65,6 +65,7 @@ mod windows {
                 _job: job,
                 killed: false,
             };
+            crate::windows_peer::register_job(&tree._job)?;
             let snapshot = handle(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0))?;
             let mut entry: THREADENTRY32 = zeroed();
             entry.dwSize = size_of::<THREADENTRY32>() as u32;
@@ -89,51 +90,24 @@ impl Tree {
         {
             windows::spawn(&mut cmd)
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let parent = libc::getpid();
-                cmd.pre_exec(move || {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if libc::getppid() != parent {
-                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                    }
-                    Ok(())
-                });
-            }
-            #[cfg(target_os = "linux")]
-            {
-                // PDEATHSIG watches the creating thread. A blocking-pool worker can retire early.
-                let (ready, result) = std::sync::mpsc::sync_channel(1);
-                let (parent_thread, lifetime) = std::sync::mpsc::channel();
-                std::thread::Builder::new()
-                    .name("codex-parent".into())
-                    .spawn(move || {
-                        if ready.send(cmd.spawn()).is_ok() {
-                            let _ = lifetime.recv();
-                        }
-                    })?;
-                let child = result
-                    .recv()
-                    .map_err(|_| io::Error::other("Codex launcher stopped"))??;
-                Ok(Self {
-                    child,
-                    killed: false,
-                    _parent_thread: parent_thread,
-                })
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                Ok(Self {
-                    child: cmd.spawn()?,
-                    killed: false,
-                })
-            }
+            let (child, supervisor) = super::linux_tree::spawn(cmd)?;
+            Ok(Self {
+                child,
+                supervisor,
+                killed: false,
+            })
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            use std::os::unix::process::CommandExt;
+            Ok(Self {
+                child: cmd.process_group(0).spawn()?,
+                killed: false,
+            })
         }
     }
     pub fn child(&mut self) -> &mut Child {
@@ -144,7 +118,9 @@ impl Tree {
             return;
         }
         self.killed = true;
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        self.supervisor.stop();
+        #[cfg(all(unix, not(target_os = "linux")))]
         unsafe {
             libc::kill(-(self.child.id() as i32), libc::SIGKILL);
         }

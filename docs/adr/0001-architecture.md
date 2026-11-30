@@ -22,6 +22,13 @@ QO 的 Rust 服务在本机后台运行，独占它启动的编程助手。Tauri
 4. 静态入口核对实际 Host。换码和 WebSocket 升级同时核对唯一的 Host 和 Origin，精确匹配 `127.0.0.1:<端口>` 与 `http://127.0.0.1:<端口>`。原生客户端也带该 Origin。无效、缺失或多值均拒绝，不采信转发头。网页跨端口访问由 Origin 校验阻断，Host 校验阻断 DNS 重绑定。Cookie 和 SameSite 均不区分端口，同一主机其他端口在路径匹配时也可能收到 cookie。此设计针对外部网页，同一操作系统用户下已运行的恶意程序在威胁范围之外。Linux 和 macOS 上，`qo open` 和托盘「在浏览器中打开」交给浏览器的一次性链接会短暂出现在进程参数里，其他本机用户可能看到并抢先使用。第一版接受此限制；后续可采用 Jupyter 的方式，打开权限为 0600 的跳转页文件。Windows 默认权限下，普通用户无法读取其他用户进程的参数。
 5. 在返回 101 前完成认证，把客户端角色绑定到连接。RPC 帧不重复带凭据。首条请求为 `initialize({versions:["qo.v1"]})`，成功返回选中的 `version`。无共同版本返回 `unsupported_version` 并断开。重连时重新认证和协商。本阶段已实现握手、换码及签发；任务和事件方法列在下节，供后续契约与服务使用。
 
+**QO 拒绝自己启动的助手及其子孙进程回连。** 服务在 `/rpc` 升级和 `POST /auth/exchange` 换码前，按已接受的 TCP 连接查客户端进程。原生令牌、桌面凭据和网页 cookie 都经过这项检查。只有能确认在所有助手进程组之外的连接才继续认证。对组内或归属不明的连接统一返回 403，登录码仍可由合法客户端使用。静态 GET 只返回文件，查询参数没有修改状态的入口。
+
+- Windows 查询 IPv4 和 IPv6 的 `GetExtendedTcpTable`，用连接两端的地址和端口匹配唯一的客户端 PID，取得进程句柄，核对创建时间，再用 `IsProcessInJob` 检查每个助手 Job。嵌套 Job 中的进程也在检查范围内。
+- Linux 用同一对端点在 `/proc/net/tcp` 和 `tcp6` 中查 socket inode，查进程持有的文件描述符，再沿父进程链检查会话的 subreaper。复核持有者和连接，以应对进程退出、PID 重用和重新收养。组内进程即使新建会话、两次 fork 后被收养，也仍属原组。没有实现对端归属检查的平台在这两个入口返回 403。
+
+已知局限是由系统服务在组外新建的进程，例如 Windows 计划任务或 Linux 系统服务。QO 只能按实际连接进程的归属判断。
+
 ## 3. 对象、状态与外部操作
 
 **候选**　直接暴露 Codex 的线程和条目，或用 QO 的 ID 关联各家回报。前者会把协议升级、重试以及跨客户端显示都绑在一家 harness 上。
@@ -152,7 +159,11 @@ QO 自身的契约来自 [packages/protocol/schema](../../packages/protocol/sche
 
 默认在服务的 PATH 中解析 Codex 可执行文件，`settings.json` 的 `codexPath` 可指定路径。每次打开会话先提交 `starting`，再释放 SQLite 写锁与服务状态锁，校验版本并握手。其他客户端此时可读取、写入或取消。启动结果通过事件线程提交为 `idle` 或 `failed`，并在同一事务定下原始回执。相同参数重试只等同一结果，取消和重启对账也能完成回执。 结束会话和轮次请求等待子进程时也释放服务锁。同一会话的进程操作按序执行，读取状态和其他会话的写入可以继续。取消会话会终止在途操作，迟到的回复不能覆盖取消状态。
 
-子进程清空继承环境后只取存在的 PATH、PATHEXT、HOME、USERPROFILE、SystemRoot、WINDIR、COMSPEC、TEMP、TMP、TMPDIR、LANG、LC_ALL、LC_CTYPE、APPDATA、LOCALAPPDATA。服务另设专用 CODEX_HOME，凭据白名单目前只有 OPENAI_API_KEY。每个会话独占一个 JSONL 进程。Windows 用 `CreateJobObjectW`、`SetInformationJobObject` 设置 KILL_ON_JOB_CLOSE，挂起创建后调用 `AssignProcessToJobObject`，再恢复主线程。如果服务恰在分配 Job 前崩溃，挂起的子进程可能残留，此时它尚未执行用户代码。Unix 单独建进程组，终止时向整组发送 SIGKILL。Linux 在 exec 前调用 `prctl(PR_SET_PDEATHSIG, SIGKILL)` 并复核父 PID，创建线程与子进程句柄同寿命。父进程猝死时该信号只直接送给 Codex。macOS 在服务崩溃时依靠 stdin EOF。finish 先关闭 stdin，默认给 CLI 5 秒完成收尾，可调 `harnessFinishSeconds`，超时结束进程树。cancel 立即结束进程树。
+子进程清空继承环境后只取存在的 PATH、PATHEXT、HOME、USERPROFILE、SystemRoot、WINDIR、COMSPEC、TEMP、TMP、TMPDIR、LANG、LC_ALL、LC_CTYPE、APPDATA、LOCALAPPDATA。服务另设专用 CODEX_HOME，凭据白名单目前只有 OPENAI_API_KEY。每个会话独占一个 JSONL 进程。finish 先关闭 stdin，默认给 CLI 5 秒完成收尾，可调 `harnessFinishSeconds`，超时结束进程树。cancel 立即结束进程树。
+
+Windows 挂起创建 Codex，将进程加入设有 `KILL_ON_JOB_CLOSE` 的 Job，登记句柄后才恢复主线程。Job 禁止子进程脱离。如果服务在分配 Job 前崩溃，挂起的子进程可能残留，此时它尚未执行用户代码。
+
+Linux 为每个会话设置独立的 `PR_SET_CHILD_SUBREAPER` 监督进程。服务先在私有状态目录登记本次系统启动下的会话标记，再通知监督进程启动 Codex。服务退出会关闭控制连接，监督进程终止并回收后代。确认已无子进程后清除标记。如果监督进程先意外退出，服务重启后仍拒绝无法确认组外身份的连接，系统重启后旧标记失效。其他 Unix 系统按进程组终止，macOS 在服务崩溃时依靠 stdin EOF。
 
 **禁用根不挡读取。** QO 不拦助手读文件。需要让助手绝对读不到某份数据时，由数据的主人用不同的系统账户隔离。禁用根和 QO 的状态、配置、运行目录都不能用作工作目录。
 
@@ -164,7 +175,7 @@ QO 自身的契约来自 [packages/protocol/schema](../../packages/protocol/sche
 
 QO 对命令和文件修改的审批一律设置 `outsideSandbox: true`，包括这两类审批的旧版方法。审批首行显示「批准即允许在沙箱外执行」，有原因时另起一行显示原文。权限和征询类审批的标记为 false。该字段参与审批摘要，创建者的决定与看到的授权范围绑定。
 
-Windows 为 app-server 指定 `windows.sandbox="unelevated"` 和 `features.prefer_mxc=false`。这个后端的「断网」依赖代理环境变量，本机地址列在 `NO_PROXY` 中，助手仍可连接本机的 QO 服务。QO-02 6/7 加入连接检查之前，Windows 上的 Codex 会话暂不启动。[固定版代理设置](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/windows-sandbox-rs/src/env.rs#L125-L139)
+Windows 为 app-server 指定 `windows.sandbox="unelevated"` 和 `features.prefer_mxc=false`。这个后端以代理环境变量限制网络，本机地址列在 `NO_PROXY` 中。助手可以建立到 QO 的 TCP 连接，服务在换码和升级时按第 2 节的规则拒绝。Windows 会话可以正常启动。[固定版代理设置](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/windows-sandbox-rs/src/env.rs#L125-L139)
 
 ## 8. 存储与恢复
 
