@@ -139,7 +139,7 @@ fn owner(server: SocketAddr, client: SocketAddr) -> io::Result<u32> {
 }
 
 /// Check the client end of an accepted connection against every QO harness job.
-pub fn windows_peer_allowed(local: SocketAddr, remote: SocketAddr) -> io::Result<bool> {
+pub fn peer_allowed(local: SocketAddr, remote: SocketAddr) -> io::Result<bool> {
     let mut observed = FILETIME::default();
     unsafe { GetSystemTimePreciseAsFileTime(&mut observed) };
     let pid = owner(local, remote)?;
@@ -213,7 +213,7 @@ mod tests {
             assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
             assert!(helper("ordinary").status().unwrap().success());
             let mut nested = Tree::spawn(helper("nested")).unwrap();
-            assert!(nested.child().wait().unwrap().success());
+            assert!(nested.wait().unwrap().success());
         } else {
             let mut stream = TcpStream::connect(env::var(ADDRESS).unwrap()).unwrap();
             // Hold the connection until the parent has checked the OS owner and membership.
@@ -238,17 +238,17 @@ mod tests {
                 match listener.accept() {
                     Ok(pair) => break pair,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        assert!(tree.child().try_wait().unwrap().is_none());
+                        assert!(tree.try_wait().unwrap().is_none());
                         assert!(Instant::now() < deadline, "job child failed to connect");
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(e) => panic!("{e}"),
                 }
             };
-            assert!(!windows_peer_allowed(local, remote).unwrap());
+            assert!(!peer_allowed(local, remote).unwrap());
             stream.write_all(&[1]).unwrap();
         }
-        assert!(tree.child().wait().unwrap().success());
+        assert!(tree.wait().unwrap().success());
     }
 
     #[test]
@@ -259,10 +259,10 @@ mod tests {
             let client = TcpStream::connect(local).unwrap();
             let (_stream, remote) = listener.accept().unwrap();
             assert_eq!(client.local_addr().unwrap(), remote);
-            assert!(windows_peer_allowed(local, remote).unwrap());
+            assert!(peer_allowed(local, remote).unwrap());
             let mut wrong = remote;
             wrong.set_port(0);
-            assert!(windows_peer_allowed(local, wrong).is_err());
+            assert!(peer_allowed(local, wrong).is_err());
         }
     }
 }

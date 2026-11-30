@@ -4,8 +4,6 @@ mod backend;
 mod client;
 mod connection;
 mod discovery;
-#[cfg(target_os = "linux")]
-mod linux_peer;
 #[cfg(all(test, windows))]
 #[path = "service/windows_evidence.rs"]
 pub(crate) mod windows_evidence;
@@ -38,8 +36,6 @@ pub fn run_service(
         Assets::Embedded,
         |settings| {
             let mut store = storage::Store::open(settings).map_err(std::io::Error::other)?;
-            #[cfg(target_os = "linux")]
-            qo_adapter_codex::configure_linux_registry(&discovery::state_dir()?)?;
             configure(&mut store);
             Ok(ServiceBackend::new(
                 store,

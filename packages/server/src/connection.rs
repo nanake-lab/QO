@@ -43,16 +43,8 @@ async fn check_peer(
     request: HttpRequest,
     next: Next,
 ) -> Response {
-    #[cfg(target_os = "linux")]
-    use crate::linux_peer::allowed;
-    #[cfg(windows)]
-    use qo_adapter_codex::windows_peer_allowed as allowed;
-    #[cfg(not(any(windows, target_os = "linux")))]
-    fn allowed(_: SocketAddr, _: SocketAddr) -> io::Result<bool> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
     if matches!(
-        tokio::task::spawn_blocking(move || allowed(local, remote)).await,
+        tokio::task::spawn_blocking(move || qo_harness::peer_allowed(local, remote)).await,
         Ok(Ok(true))
     ) {
         next.run(request).await

@@ -1,19 +1,8 @@
 //! Codex JSONL callback routing. Replying is the responsibility of the task owner.
 mod adapter;
 mod callbacks;
-#[cfg(target_os = "linux")]
-mod linux_tree;
-#[cfg(target_os = "linux")]
-pub use linux_tree::{
-    configure_linux_registry, linux_hidden_peer_might_be_managed, linux_peer_is_managed,
-};
-mod tree;
-#[cfg(windows)]
-mod windows_peer;
 mod wire;
 pub use adapter::CodexFactory;
-#[cfg(windows)]
-pub use windows_peer::windows_peer_allowed;
 pub mod generated;
 mod method;
 pub use method::Method;

@@ -1,13 +1,13 @@
 use std::{
     io,
-    process::{Child, Command},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus},
 };
 
 pub struct Tree {
     child: Child,
     killed: bool,
     #[cfg(target_os = "linux")]
-    supervisor: super::linux_tree::Supervisor,
+    _parent_thread: std::sync::mpsc::Sender<()>,
     #[cfg(windows)]
     _job: std::os::windows::io::OwnedHandle,
 }
@@ -86,41 +86,66 @@ mod windows {
 }
 impl Tree {
     pub fn spawn(mut cmd: Command) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         #[cfg(windows)]
         {
             windows::spawn(&mut cmd)
         }
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-            let (child, supervisor) = super::linux_tree::spawn(cmd)?;
+            let (child, parent_thread) = crate::process_group::spawn(cmd)?;
             Ok(Self {
                 child,
-                supervisor,
+                _parent_thread: parent_thread,
                 killed: false,
             })
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         {
-            use std::os::unix::process::CommandExt;
             Ok(Self {
-                child: cmd.process_group(0).spawn()?,
+                child: cmd.spawn()?,
                 killed: false,
             })
         }
     }
-    pub fn child(&mut self) -> &mut Child {
-        &mut self.child
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        #[cfg(target_os = "linux")]
+        if !self.killed {
+            return crate::process_group::status(self.id(), libc::WNOHANG);
+        }
+        self.child.try_wait()
+    }
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        #[cfg(target_os = "linux")]
+        if !self.killed {
+            self.child.stdin.take();
+            return crate::process_group::status(self.id(), 0)?
+                .ok_or_else(|| io::Error::other("missing child exit status"));
+        }
+        self.child.wait()
     }
     pub fn kill(&mut self) {
         if self.killed {
             return;
         }
         self.killed = true;
-        #[cfg(target_os = "linux")]
-        self.supervisor.stop();
-        #[cfg(all(unix, not(target_os = "linux")))]
+        #[cfg(unix)]
         unsafe {
             libc::kill(-(self.child.id() as i32), libc::SIGKILL);
         }
@@ -131,6 +156,12 @@ impl Tree {
                 self._job.as_raw_handle(),
                 1,
             );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Reap only after removal so the registered group ID cannot be reused.
+            let _ = crate::process_group::status(self.id(), 0);
+            crate::process_group::remove(self.id());
         }
         let _ = self.child.wait();
     }
