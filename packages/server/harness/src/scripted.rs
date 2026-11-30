@@ -43,6 +43,7 @@ enum Step {
         diff: String,
         #[serde(default)]
         approval: bool,
+        reason: Option<String>,
     },
     Input {
         questions: Vec<InputQuestion>,
@@ -81,7 +82,7 @@ fn script(input: &str) -> Vec<Step> {
     serde_json::from_str(scripts!(
         "approval",
         "approval-twice",
-        "sandbox-retry",
+        "sandbox-write",
         "file-approval",
         "input",
         "reroute",
@@ -249,28 +250,13 @@ impl Playback {
     ) -> io::Result<()> {
         self.changed(&item)?;
         if approval {
-            let outside_sandbox =
-                reason.as_deref() == Some("command failed; retry without sandbox?");
-            let (kind, method, params, summary) = if output.is_some() {
+            let (kind, method, mut params, operation) = if output.is_some() {
                 let cmd = item["content"]["command"].as_str().unwrap();
-                let mut params = json!({"command":cmd});
-                let summary = if let Some(reason) = reason.filter(|r| !r.is_empty()) {
-                    params["reason"] = json!(reason);
-                    params["cwd"] = json!(self.cwd);
-                    let warning = if outside_sandbox {
-                        "将在沙箱外执行\n"
-                    } else {
-                        ""
-                    };
-                    format!("{warning}{cmd}\ncwd: {}\n原因：{reason}", self.cwd)
-                } else {
-                    cmd.to_owned()
-                };
                 (
                     ApprovalKind::CommandExecution,
                     "item/commandExecution/requestApproval",
-                    params,
-                    summary,
+                    json!({"command":cmd, "cwd":self.cwd}),
+                    format!("{cmd}\ncwd: {}", self.cwd),
                 )
             } else {
                 let content = item["content"].clone();
@@ -286,6 +272,14 @@ impl Playback {
                     summary,
                 )
             };
+            let mut summary = format!("批准即允许在沙箱外执行\n{operation}");
+            if let Some(reason) = reason {
+                if !reason.is_empty() {
+                    summary.push_str("\n原因：");
+                    summary.push_str(&reason);
+                }
+                params["reason"] = json!(reason);
+            }
             let callback = id();
             self.events.send(HarnessEvent::Approval {
                 callback: callback.clone(),
@@ -293,7 +287,7 @@ impl Playback {
                 item: Some(item["itemId"].as_str().unwrap().into()),
                 material: Material {
                     kind,
-                    outside_sandbox,
+                    outside_sandbox: true,
                     raw: RawRequest {
                         method: method.into(),
                         params: params.as_object().unwrap().clone(),
@@ -365,11 +359,12 @@ impl Playback {
                     file,
                     diff,
                     approval,
+                    reason,
                 } => self.operation(
                     self.item("file_change", json!({"path":file,"diff":diff})),
                     approval,
                     None,
-                    None,
+                    reason,
                 )?,
                 Step::Input { questions } => {
                     let callback = id();

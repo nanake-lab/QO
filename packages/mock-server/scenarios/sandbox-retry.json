@@ -1,9 +1,0 @@
-[
-  {
-    "command": "touch example.txt",
-    "output": "",
-    "approval": true,
-    "reason": "command failed; retry without sandbox?"
-  },
-  { "end": true }
-]

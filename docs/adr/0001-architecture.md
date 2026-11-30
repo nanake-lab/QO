@@ -160,7 +160,9 @@ QO 自身的契约来自 [packages/protocol/schema](../../packages/protocol/sche
 
 写操作要由任务创建者一次性批准。QO 以只读沙箱启动临时线程，核对 cwd、只读、无网络以及 `untrusted` / `user` 审批设置。禁用自动评审、会话放行和扩权规则。可继续执行哪些只读命令由固定版的内置可信规则决定，QO 只转交 harness 实际发出的请求。
 
-Codex 0.162.1 在命令被只读沙箱拒绝后，可以发出原因恰为 `command failed; retry without sandbox?` 的命令审批。QO 将这类请求的 `outsideSandbox` 设为 true，计入摘要，在首行显示「将在沙箱外执行」并附上原始原因。创建者批准后，该命令在沙箱外执行。对于此前已经批准的命令，固定版可以跳过第二次询问，所以这个标记只识别实际收到的重试审批。[原因与审批分支](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/orchestrator.rs#L471-L511) · [已批准命令的判断](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/sandboxing.rs#L333-L339) · [重试的沙箱选择与执行](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/orchestrator.rs#L514-L560)
+**在 Codex 0.162.1 下，批准一条命令或文件修改，就允许它在沙箱外执行。** 只读沙箱约束由内置可信规则自动放行的命令。对创建者已经批准的操作，如果沙箱拒绝，固定版可以直接在沙箱外重试，无需再次询问。[已批准操作的重试判断](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/orchestrator.rs#L481-L511) · [重试的沙箱选择与执行](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/orchestrator.rs#L514-L560) · [文件修改的重试策略](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/runtimes/apply_patch.rs#L116-L123)
+
+QO 对命令和文件修改的审批一律设置 `outsideSandbox: true`，包括这两类审批的旧版方法。审批首行显示「批准即允许在沙箱外执行」，有原因时另起一行显示原文。权限和征询类审批的标记为 false。该字段参与审批摘要，创建者的决定与看到的授权范围绑定。
 
 Windows 为 app-server 指定 `windows.sandbox="unelevated"` 和 `features.prefer_mxc=false`。这个后端的「断网」依赖代理环境变量，本机地址列在 `NO_PROXY` 中，助手仍可连接本机的 QO 服务。QO-02 6/7 加入连接检查之前，Windows 上的 Codex 会话暂不启动。[固定版代理设置](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/windows-sandbox-rs/src/env.rs#L125-L139)
 

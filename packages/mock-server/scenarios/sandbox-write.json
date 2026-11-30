@@ -1,0 +1,15 @@
+[
+  {
+    "command": "touch example.txt",
+    "output": "",
+    "approval": true,
+    "reason": "Create the example file"
+  },
+  {
+    "file": "example.txt",
+    "diff": "+example",
+    "approval": true,
+    "reason": "Add an example"
+  },
+  { "end": true }
+]

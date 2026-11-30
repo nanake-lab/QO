@@ -9,15 +9,16 @@
     "taskId": "00000000-0000-4000-8000-000000000001",
     "sessionId": "00000000-0000-4000-8000-000000000001",
     "kind": "command_execution",
-    "outsideSandbox": false,
+    "outsideSandbox": true,
     "raw": {
       "method": "item/commandExecution/requestApproval",
       "params": {},
       "context": {
-        "command": "echo demo"
+        "command": "echo demo",
+        "cwd": "/work"
       }
     },
-    "summary": "echo demo",
+    "summary": "批准即允许在沙箱外执行\necho demo\ncwd: /work",
     "digest": "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd",
     "expiresAt": "2026-11-27T08:00:00Z",
     "state": "pending"

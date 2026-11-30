@@ -19,7 +19,14 @@ pub fn private_decisions_and_single_use(target: &dyn Target) {
     let first = owner.notice("approval.requested");
     let get = lookup(&first);
     assert_eq!(first["state"], "pending");
-    assert_eq!(first["outsideSandbox"], false);
+    assert_eq!(first["outsideSandbox"], true);
+    assert_eq!(
+        first["summary"],
+        format!(
+            "批准即允许在沙箱外执行\necho approved\ncwd: {}",
+            first["raw"]["params"]["cwd"].as_str().unwrap()
+        )
+    );
     let mut allow = decision(&first, "allow_once");
     observer.reject("approval.get", get.clone(), "forbidden");
     observer.reject("approval.decide", allow.clone(), "forbidden");
@@ -109,24 +116,24 @@ pub fn private_decisions_and_single_use(target: &dyn Target) {
     }
 }
 
-pub fn sandbox_retry(target: &dyn Target) {
+pub fn sandbox_write(target: &dyn Target) {
     let s = Instance::start(target, Default::default());
     let mut owner = s.native();
     let task = native_task(&s, &mut owner);
     let session = id();
     owner.call("session.open", json!({"taskId":task,"sessionId":session}));
-    start(&mut owner, &session, "sandbox-retry");
+    start(&mut owner, &session, "sandbox-write");
     let request = owner.notice("approval.requested");
     assert_eq!(request["outsideSandbox"], true);
     assert_eq!(
         request["raw"]["params"]["reason"],
-        "command failed; retry without sandbox?"
+        "Create the example file"
     );
     let params = &request["raw"]["params"];
     assert_eq!(
         request["summary"],
         format!(
-            "将在沙箱外执行\n{}\ncwd: {}\n原因：command failed; retry without sandbox?",
+            "批准即允许在沙箱外执行\n{}\ncwd: {}\n原因：Create the example file",
             params["command"].as_str().unwrap(),
             params["cwd"].as_str().unwrap()
         )
@@ -140,6 +147,17 @@ pub fn sandbox_retry(target: &dyn Target) {
     assert_ne!(vote["digest"], request["digest"]);
     owner.reject("approval.decide", vote, "digest_mismatch");
     let denied = owner.call("approval.decide", decision(&request, "deny"));
+    assert_eq!(denied["delivery"], "sent");
+
+    let file = owner.notice("approval.requested");
+    assert_eq!(file["kind"], "file_change");
+    assert_eq!(file["outsideSandbox"], true);
+    assert_eq!(file["raw"]["params"]["reason"], "Add an example");
+    assert_eq!(
+        file["summary"],
+        "批准即允许在沙箱外执行\n修改 example.txt\n+example\n原因：Add an example"
+    );
+    let denied = owner.call("approval.decide", decision(&file, "deny"));
     assert_eq!(denied["delivery"], "sent");
 }
 

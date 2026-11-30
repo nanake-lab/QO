@@ -372,7 +372,8 @@
           "$ref": "#/definitions/ApprovalKind"
         },
         "outsideSandbox": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "为 true 时，批准后 harness 可以不经再次询问在沙箱外执行该操作。"
         },
         "raw": {
           "$ref": "#/definitions/RawRequest"
@@ -1431,7 +1432,8 @@
           "$ref": "#/definitions/ApprovalKind"
         },
         "outsideSandbox": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "为 true 时，批准后 harness 可以不经再次询问在沙箱外执行该操作。"
         },
         "raw": {
           "$ref": "#/definitions/RawRequest"

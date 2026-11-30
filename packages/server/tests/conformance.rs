@@ -54,8 +54,8 @@ mod events {
 mod approvals {
     use super::TARGET;
     #[test]
-    fn sandbox_retry() {
-        qo_conformance::approvals::sandbox_retry(&TARGET);
+    fn sandbox_write() {
+        qo_conformance::approvals::sandbox_write(&TARGET);
     }
     #[test]
     fn private_decisions_and_single_use() {

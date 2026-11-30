@@ -11,9 +11,6 @@ use std::{
 };
 use uuid::Uuid;
 
-// Codex 0.162.1, build_denial_reason_from_output. Recheck on every CLI upgrade.
-const OUTSIDE_SANDBOX_REASON: &str = "command failed; retry without sandbox?";
-
 enum Response {
     Review {
         kind: ApprovalKind,
@@ -365,10 +362,14 @@ impl Callbacks {
             _ => {
                 let reason = p["reason"].as_str().filter(|s| !s.is_empty());
                 let kind = response.kind().unwrap();
-                let outside_sandbox = kind == ApprovalKind::CommandExecution
-                    && reason == Some(OUTSIDE_SANDBOX_REASON);
+                // Codex 0.162.1 can retry an approved command or patch outside the sandbox
+                // without asking again, including when the first approval has no reason.
+                let outside_sandbox = matches!(
+                    kind,
+                    ApprovalKind::CommandExecution | ApprovalKind::FileChange
+                );
                 if outside_sandbox {
-                    summary.insert_str(0, "将在沙箱外执行\n");
+                    summary.insert_str(0, "批准即允许在沙箱外执行\n");
                 }
                 if let Some(reason) = reason {
                     summary.push_str("\n原因：");
@@ -542,45 +543,60 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    fn only_the_pinned_command_retry_marks_execution_outside_the_sandbox() {
-        // Independent wire literal from 0.162.1. Recheck the upstream callback on CLI upgrade.
-        const RETRY: &str = "command failed; retry without sandbox?";
+    fn approvals_describe_what_the_harness_can_do_after_consent() {
         let command = json!({"threadId":"thread","turnId":"remote","itemId":"cmd","command":"echo ok","cwd":"/work","startedAtMs":1});
-        let patch = json!({"conversationId":"thread","callId":"patch","fileChanges":{"x":{"type":"add","content":"example"}}});
-        for (method, mut params, reason, outside) in [
-            (
-                "item/commandExecution/requestApproval",
-                command.clone(),
-                Some(RETRY),
-                true,
-            ),
-            (
-                "item/commandExecution/requestApproval",
-                command.clone(),
-                Some("command failed; retry without sandbox? "),
-                false,
-            ),
-            (
-                "item/commandExecution/requestApproval",
-                command.clone(),
-                Some(""),
-                false,
-            ),
+        let legacy_command = json!({"conversationId":"thread","callId":"cmd","command":["echo","ok"],"cwd":"/work","parsedCmd":[],"reason":"requested by tool"});
+        let file_change = json!({"threadId":"thread","turnId":"remote","itemId":"patch","startedAtMs":1,"reason":"create a file"});
+        let legacy_patch = json!({"conversationId":"thread","callId":"patch","fileChanges":{"x":{"type":"add","content":"example"}},"reason":""});
+        let permissions = json!({"threadId":"thread","turnId":"remote","itemId":"perm","cwd":"/work","startedAtMs":1,"permissions":{},"reason":"read directory"});
+        let elicitation = json!({"threadId":"thread","turnId":null,"serverName":"mcp","mode":"url","elicitationId":"e","message":"Login","url":"https://example.test/"});
+        for (method, params, outside, expected_summary) in [
             (
                 "item/commandExecution/requestApproval",
                 command,
-                None,
-                false,
+                true,
+                "批准即允许在沙箱外执行\necho ok\ncwd: /work",
             ),
-            ("applyPatchApproval", patch, Some(RETRY), false),
+            (
+                "execCommandApproval",
+                legacy_command,
+                true,
+                "批准即允许在沙箱外执行\n[\"echo\",\"ok\"]\ncwd: /work\n原因：requested by tool",
+            ),
+            (
+                "item/fileChange/requestApproval",
+                file_change,
+                true,
+                "批准即允许在沙箱外执行\n{\"type\":\"add\"} x\nexample\n原因：create a file",
+            ),
+            (
+                "applyPatchApproval",
+                legacy_patch,
+                true,
+                "批准即允许在沙箱外执行\n{\"type\":\"add\"} x\nexample",
+            ),
+            (
+                "item/permissions/requestApproval",
+                permissions,
+                false,
+                "{} (cwd: /work)\n该版本最短授权范围为整轮，只能拒绝。\n原因：read directory",
+            ),
+            (
+                "mcpServer/elicitation/request",
+                elicitation,
+                false,
+                "mcp: Login\nhttps://example.test/",
+            ),
         ] {
-            if let Some(reason) = reason {
-                params["reason"] = json!(reason);
-            }
             let mut wire = Wire::new("session".into(), "thread".into());
             wire.begin("local".into(), "remote".into());
             let (tx, rx) = mpsc::channel();
             let sink = EventSink::new("session".into(), tx);
+            if method == "item/fileChange/requestApproval" {
+                let patch = json!({"threadId":"thread","turnId":"remote","itemId":"patch","changes":[{"path":"x","kind":{"type":"add"},"diff":"example"}]});
+                wire.notify("item/fileChange/patchUpdated", &patch, &sink)
+                    .unwrap();
+            }
             Callbacks::default()
                 .request(&mut wire, &sink, &json!(1), method, &params, None)
                 .unwrap();
@@ -591,19 +607,8 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(material.outside_sandbox, outside);
-            assert_eq!(material.summary.starts_with("将在沙箱外执行\n"), outside);
-            if method == "item/commandExecution/requestApproval" {
-                let mut expected = String::new();
-                if outside {
-                    expected.push_str("将在沙箱外执行\n");
-                }
-                expected.push_str("echo ok\ncwd: /work");
-                if let Some(reason) = reason.filter(|s| !s.is_empty()) {
-                    expected.push_str(&format!("\n原因：{reason}"));
-                }
-                assert_eq!(material.summary, expected);
-            }
+            assert_eq!(material.outside_sandbox, outside, "{method}");
+            assert_eq!(material.summary, expected_summary, "{method}");
         }
     }
 
