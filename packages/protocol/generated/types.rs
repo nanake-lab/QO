@@ -248,6 +248,7 @@ pub struct ApprovalRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item_id: Option<Id>,
     pub kind: ApprovalKind,
+    pub outside_sandbox: bool,
     pub raw: RawRequest,
     pub summary: String,
     pub digest: Digest,
@@ -655,6 +656,7 @@ pub struct ApprovalDigestInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item_id: Option<Id>,
     pub kind: ApprovalKind,
+    pub outside_sandbox: bool,
     pub raw: RawRequest,
     pub summary: String,
     pub expires_at: Timestamp,

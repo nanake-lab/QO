@@ -3,16 +3,24 @@
   "taskId": "00000000-0000-4000-8000-000000000001",
   "sessionId": "00000000-0000-4000-8000-000000000002",
   "kind": "file_change",
+  "outsideSandbox": true,
   "raw": {
     "method": "item/fileChange/requestApproval",
     "params": {},
     "context": {
-      "path": "demo.txt",
-      "diff": "+demo"
+      "changes": [
+        {
+          "kind": {
+            "type": "add"
+          },
+          "path": "demo.txt",
+          "diff": "+demo"
+        }
+      ]
     }
   },
-  "summary": "Update demo.txt",
-  "digest": "81ed170109778cf972a8c788ed200dba185693f577a30b084dcac612b3b9ea73",
+  "summary": "批准即允许在沙箱外执行\n{\"type\":\"add\"} demo.txt\n+demo",
+  "digest": "3cfae9357427932d17d8d52db38c4f0dfe7b590bf5c328ef178200615703644e",
   "expiresAt": "2026-11-27T08:00:00Z",
   "state": "pending"
 }

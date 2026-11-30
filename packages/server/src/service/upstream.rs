@@ -181,6 +181,7 @@ impl ServiceBackend {
                     turn_id: turn,
                     item_id: item,
                     kind: material.kind,
+                    outside_sandbox: material.outside_sandbox,
                     raw: material.raw,
                     summary: material.summary,
                     digest: String::new(),

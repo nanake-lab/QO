@@ -34,7 +34,7 @@ QO 的 Rust 服务在本机后台运行，独占它启动的编程助手。Tauri
 | Session 会话 | sessionId、taskId、harness、harnessVersion、model?、reasoningEffort?、serviceTier?、state、error?、createdAt、cancelledBy?、endedAt? | 客户端生成 sessionId。harnessVersion 在 starting 时为 unavailable，握手成功后为核对过的 CLI 版本（mock 为 crate 版本）。model、reasoningEffort、serviceTier 取上游在 thread/start 返回的生效值，未报告的字段省略。上游报告 model/rerouted 时更新 Session 并发 session.changed。starting → idle。开始轮次进入 running。需要输入或审批时进入 waiting_input 或 waiting_approval。处理后回到相应等待态或 running。轮次结束回 idle，显式结束空闲会话成为 completed。启动或执行故障可成为 failed。显式取消可从任何非终态进入 cancelled。此时必须记录 cancelledBy（外部创建者为 owner，内置界面为 ui）。session.changed 向所有观察者公布该值。 |
 | Turn 轮次 | turnId、sessionId、input、state、startedAt、endedAt? | 客户端生成 turnId，每次追加另生成 appendId。同一会话同时只有一个 active 轮次。running → completed / interrupted / failed。等待期间轮次仍为 running。追加指令属于同一轮。 |
 | Item 条目 | itemId、turnId、kind、state、content、startedAt、endedAt? | assistant_message 累积文本。command_execution 记录命令、输出和可用的退出码。file_change 记录路径与变更。running → completed / failed / interrupted。一次性条目可直接以终态产生。 |
-| ApprovalRequest 审批请求 | approvalId、taskId、sessionId、turnId?、itemId?、kind、raw、summary、digest、expiresAt、state | 新请求为 pending，只接受一份决定。可进入 decided、expired 或 withdrawn。续期发新 ID。私有载荷的可见性见第 5 节。 |
+| ApprovalRequest 审批请求 | approvalId、taskId、sessionId、turnId?、itemId?、kind、raw、summary、outsideSandbox、digest、expiresAt、state | 新请求为 pending，只接受一份决定。可进入 decided、expired 或 withdrawn。续期发新 ID。私有载荷的可见性见第 5 节。 |
 | ApprovalDecision 审批决定 | decisionId、approvalId、digest、choice、answer?、decidedAt、delivery | 创建方为每次决定生成 decisionId，choice 为 allow_once 或 deny。征询类请求可带所有者明确填写且符合请求表单的回答。服务持久化后 delivery 为 recorded，交付后为 sent，无法确认则为 unknown，不重放授权。 |
 | ApprovalStatus 审批状态 | approvalId、taskId、sessionId、kind、state、expiresAt、digest、decision? | 所有者可查询任务整个存续期内的记录，包括关闭后。已有决定时提供 decisionId、choice、decidedAt、delivery。 |
 | Usage 用量 | sessionId、turnId?、model?、reasoningEffort?、serviceTier?、source、counts、observedAt | 只读快照，以来源、会话及其统计维度为键，同一键由新快照替换。缺失的计数为 null，已知的零写为十进制字符串 `"0"`。缺失的统计维度可省略。观察样本的唯一 ID 为对应事件游标。 |
@@ -154,9 +154,17 @@ QO 自身的契约来自 [packages/protocol/schema](../../packages/protocol/sche
 
 子进程清空继承环境后只取存在的 PATH、PATHEXT、HOME、USERPROFILE、SystemRoot、WINDIR、COMSPEC、TEMP、TMP、TMPDIR、LANG、LC_ALL、LC_CTYPE、APPDATA、LOCALAPPDATA。服务另设专用 CODEX_HOME，凭据白名单目前只有 OPENAI_API_KEY。每个会话独占一个 JSONL 进程。Windows 用 `CreateJobObjectW`、`SetInformationJobObject` 设置 KILL_ON_JOB_CLOSE，挂起创建后调用 `AssignProcessToJobObject`，再恢复主线程。如果服务恰在分配 Job 前崩溃，挂起的子进程可能残留，此时它尚未执行用户代码。Unix 单独建进程组，终止时向整组发送 SIGKILL。Linux 在 exec 前调用 `prctl(PR_SET_PDEATHSIG, SIGKILL)` 并复核父 PID，创建线程与子进程句柄同寿命。父进程猝死时该信号只直接送给 Codex。macOS 在服务崩溃时依靠 stdin EOF。finish 先关闭 stdin，默认给 CLI 5 秒完成收尾，可调 `harnessFinishSeconds`，超时结束进程树。cancel 立即结束进程树。
 
-固定版本采用交互审批策略 `untrusted`、审批接收方 `user`、初始沙箱 `read-only`。核对 thread/start 返回的生效设置，禁用自动评审、会话放行和扩权规则。调用方不得覆盖。可继续执行哪些只读命令仍由该版本的内置可信规则决定，QO 只能转交 harness 实际发出的请求。写操作须有可核对的一次性审批与隔离边界，沙箱无法实现时终止该操作。[Codex 固定版配置](https://github.com/openai/codex/tree/rust-v0.162.1/codex-rs/app-server-protocol/schema/typescript/v2)
+**禁用根不挡读取。** QO 不拦助手读文件。需要让助手绝对读不到某份数据时，由数据的主人用不同的系统账户隔离。禁用根和 QO 的状态、配置、运行目录都不能用作工作目录。
 
-默认工作目录为受管根下按 taskId 新建的目录。同一任务内的会话共用它。客户端也可声明任务独占的现有目录及 forbiddenRoots。创建时和启动每个进程前，解析实际绝对路径，跟随符号链接及 Windows junction，按平台大小写和路径分量比较。目录位于禁用根内或覆盖禁用根、与其他活动任务目录重叠、无法解析，或进入 QO 私有数据区时，拒绝启动。目录选择限制的是 cwd。进程可访问的文件范围由沙箱另行执行。
+默认工作目录位于受管根下，以 taskId 命名，同一任务内的会话共用。客户端也可声明任务独占的现有目录及 forbiddenRoots。创建任务和启动每个进程前，解析实际绝对路径，跟随符号链接及 Windows junction，按平台大小写和路径分量比较。目录位于禁用根内或覆盖禁用根、与其他活动任务目录重叠、无法解析，或进入 QO 私有数据区时，拒绝启动。
+
+写操作要由任务创建者一次性批准。QO 以只读沙箱启动临时线程，核对 cwd、只读、无网络以及 `untrusted` / `user` 审批设置。禁用自动评审、会话放行和扩权规则。可继续执行哪些只读命令由固定版的内置可信规则决定，QO 只转交 harness 实际发出的请求。
+
+**在 Codex 0.162.1 下，批准一条命令或文件修改，就允许它在沙箱外执行。** 只读沙箱约束由内置可信规则自动放行的命令。对创建者已经批准的操作，如果沙箱拒绝，固定版可以直接在沙箱外重试，无需再次询问。[已批准操作的重试判断](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/orchestrator.rs#L481-L511) · [重试的沙箱选择与执行](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/orchestrator.rs#L514-L560) · [文件修改的重试策略](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/core/src/tools/runtimes/apply_patch.rs#L116-L123)
+
+QO 对命令和文件修改的审批一律设置 `outsideSandbox: true`，包括这两类审批的旧版方法。审批首行显示「批准即允许在沙箱外执行」，有原因时另起一行显示原文。权限和征询类审批的标记为 false。该字段参与审批摘要，创建者的决定与看到的授权范围绑定。
+
+Windows 为 app-server 指定 `windows.sandbox="unelevated"` 和 `features.prefer_mxc=false`。这个后端的「断网」依赖代理环境变量，本机地址列在 `NO_PROXY` 中，助手仍可连接本机的 QO 服务。QO-02 6/7 加入连接检查之前，Windows 上的 Codex 会话暂不启动。[固定版代理设置](https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/windows-sandbox-rs/src/env.rs#L125-L139)
 
 ## 8. 存储与恢复
 

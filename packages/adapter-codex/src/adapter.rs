@@ -18,6 +18,16 @@ use std::{
 
 // Bound a stalled version query or missing local RPC reply, independently of model turn duration.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(windows)]
+const APP_SERVER_ARGS: &[&str] = &[
+    "app-server",
+    "-c",
+    r#"windows.sandbox="unelevated""#,
+    "-c",
+    "features.prefer_mxc=false",
+];
+#[cfg(not(windows))]
+const APP_SERVER_ARGS: &[&str] = &["app-server"];
 const SYSTEM_ENV: &[&str] = &[
     "PATH",
     "PATHEXT",
@@ -376,7 +386,12 @@ impl HarnessFactory for CodexFactory {
         fs::create_dir_all(&self.home)?;
         let executable = self.executable()?;
         let version = self.version(&executable, task, &sink)?;
-        let tree = self.spawn(&executable, &["app-server"], task, &sink)?;
+        if cfg!(windows) {
+            return Err(io::Error::other(
+                "Windows Codex sessions are disabled until QO-02 6/7 adds the connection check",
+            ));
+        }
+        let tree = self.spawn(&executable, APP_SERVER_ARGS, task, &sink)?;
         let mut proc = Process::connect(
             tree,
             sink,

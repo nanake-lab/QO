@@ -1,7 +1,7 @@
 {
   "decisionId": "00000000-0000-4000-8000-000000000006",
   "approvalId": "00000000-0000-4000-8000-000000000005",
-  "digest": "632d9429e5a6398b7ba68c82545b6316d899d80c333bf9d210e8962eed801541",
+  "digest": "25bf191cbf54ca25d37bf14e97eca39e57e08233f14aa9b33bb332bbd4e45d59",
   "choice": "allow_once",
   "decidedAt": "2026-11-27T08:00:00Z",
   "delivery": "recorded"

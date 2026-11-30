@@ -182,6 +182,7 @@ async fn withdrawal_reveals_waiting_input_and_secret_is_delivered_only_to_its_ca
                 context: None,
             },
             summary: "private-summary-marker".into(),
+            outside_sandbox: false,
         },
     })
     .unwrap();
@@ -614,6 +615,15 @@ fn real_codex_handshake_and_finish() {
     let session = backend
         .call(peer, Method::SessionOpen, args.clone())
         .unwrap();
+    assert!(!dir.path().join("codex/config.toml").exists());
+    if cfg!(windows) {
+        assert_eq!(session["state"], "failed");
+        assert_eq!(
+            session["error"],
+            "Windows Codex sessions are disabled until QO-02 6/7 adds the connection check"
+        );
+        return;
+    }
     assert_eq!(session["state"], "idle", "{}", session["error"]);
     assert_eq!(session["harnessVersion"], "0.162.1");
     assert!(dir.path().join("codex").is_dir());
@@ -844,6 +854,7 @@ async fn crash_marks_only_unconfirmed_decisions_unknown_and_never_replays_them()
                     context: None,
                 },
                 summary: "test".into(),
+                outside_sandbox: false,
             },
         })
         .unwrap();

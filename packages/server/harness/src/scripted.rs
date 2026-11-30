@@ -36,12 +36,14 @@ enum Step {
         output: String,
         #[serde(default)]
         approval: bool,
+        reason: Option<String>,
     },
     File {
         file: String,
         diff: String,
         #[serde(default)]
         approval: bool,
+        reason: Option<String>,
     },
     Input {
         questions: Vec<InputQuestion>,
@@ -80,6 +82,7 @@ fn script(input: &str) -> Vec<Step> {
     serde_json::from_str(scripts!(
         "approval",
         "approval-twice",
+        "sandbox-write",
         "file-approval",
         "input",
         "reroute",
@@ -98,13 +101,14 @@ impl HarnessFactory for Scripted {
     fn name(&self) -> &str {
         "mock"
     }
-    fn start(&self, _: &Task, p: &SessionOpenParams, events: EventSink) -> io::Result<Started> {
+    fn start(&self, task: &Task, p: &SessionOpenParams, events: EventSink) -> io::Result<Started> {
         Ok(Started {
             version: env!("CARGO_PKG_VERSION").into(),
             model: p.model.clone(),
             reasoning_effort: p.reasoning_effort.clone(),
             service_tier: p.service_tier.clone(),
             process: Box::new(Process {
+                cwd: task.cwd.clone(),
                 model: Arc::new(Mutex::new(p.model.clone())),
                 events,
                 options: p.clone(),
@@ -120,6 +124,7 @@ struct Response {
     accepted: Sender<()>,
 }
 struct Process {
+    cwd: String,
     model: Arc<Mutex<Option<String>>>,
     events: EventSink,
     options: SessionOpenParams,
@@ -130,6 +135,7 @@ impl Harness for Process {
     fn start_turn(&mut self, turn: &str, input: &str) -> io::Result<()> {
         let (tx, rx) = mpsc::channel();
         let playback = Playback {
+            cwd: self.cwd.clone(),
             model: self.model.clone(),
             turn: turn.into(),
             events: self.events.clone(),
@@ -198,6 +204,7 @@ fn stopped() -> io::Error {
     io::Error::other("script stopped")
 }
 struct Playback {
+    cwd: String,
     model: Arc<Mutex<Option<String>>>,
     turn: Id,
     events: EventSink,
@@ -239,16 +246,17 @@ impl Playback {
         mut item: serde_json::Value,
         approval: bool,
         output: Option<String>,
+        reason: Option<String>,
     ) -> io::Result<()> {
         self.changed(&item)?;
         if approval {
-            let (kind, method, params, summary) = if output.is_some() {
+            let (kind, method, mut params, operation) = if output.is_some() {
                 let cmd = item["content"]["command"].as_str().unwrap();
                 (
                     ApprovalKind::CommandExecution,
                     "item/commandExecution/requestApproval",
-                    json!({"command":cmd}),
-                    cmd.to_owned(),
+                    json!({"command":cmd, "cwd":self.cwd}),
+                    format!("{cmd}\ncwd: {}", self.cwd),
                 )
             } else {
                 let content = item["content"].clone();
@@ -264,6 +272,14 @@ impl Playback {
                     summary,
                 )
             };
+            let mut summary = format!("批准即允许在沙箱外执行\n{operation}");
+            if let Some(reason) = reason {
+                if !reason.is_empty() {
+                    summary.push_str("\n原因：");
+                    summary.push_str(&reason);
+                }
+                params["reason"] = json!(reason);
+            }
             let callback = id();
             self.events.send(HarnessEvent::Approval {
                 callback: callback.clone(),
@@ -271,6 +287,7 @@ impl Playback {
                 item: Some(item["itemId"].as_str().unwrap().into()),
                 material: Material {
                     kind,
+                    outside_sandbox: true,
                     raw: RawRequest {
                         method: method.into(),
                         params: params.as_object().unwrap().clone(),
@@ -331,19 +348,23 @@ impl Playback {
                     command,
                     output,
                     approval,
+                    reason,
                 } => self.operation(
                     self.item("command_execution", json!({"command":command,"output":""})),
                     approval,
                     Some(output),
+                    reason,
                 )?,
                 Step::File {
                     file,
                     diff,
                     approval,
+                    reason,
                 } => self.operation(
                     self.item("file_change", json!({"path":file,"diff":diff})),
                     approval,
                     None,
+                    reason,
                 )?,
                 Step::Input { questions } => {
                     let callback = id();
