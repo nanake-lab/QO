@@ -2,6 +2,7 @@ use crate::{
     Backend, Failure, Notifications, Peer, Role, RpcResult, Settings,
     harness::*,
     storage::{self, Projection, Result, Store, View},
+    workspace::{self, Workspaces},
 };
 use chrono::{SecondsFormat, Utc};
 use qo_protocol::*;
@@ -78,6 +79,8 @@ struct Live {
     in_flight: BTreeMap<Id, Vec<HarnessEvent>>,
     termination: BTreeMap<Id, EventSink>,
     processes: BTreeMap<Id, Box<dyn Harness>>,
+    // A running process still occupies its launch directory if a declared link is retargeted.
+    session_cwds: BTreeMap<Id, (Id, PathBuf)>,
     pending: BTreeMap<Id, Pending>,
 }
 impl Live {
@@ -94,6 +97,7 @@ impl Live {
         }
     }
     fn forget_session(&mut self, sid: &str) {
+        self.session_cwds.remove(sid);
         self.streams.retain(|(session, _, _), _| session != sid);
         self.pending.retain(|_, p| p.session() != sid);
         self.processes.remove(sid);
@@ -128,7 +132,7 @@ impl Live {
 pub struct ServiceBackend {
     store: Store,
     factory: Option<Box<dyn HarnessFactory>>,
-    workspaces: PathBuf,
+    workspaces: Workspaces,
     secrets: Arc<Secrets>,
     ready: std::sync::Condvar,
     ttl: chrono::TimeDelta,
@@ -140,8 +144,14 @@ impl ServiceBackend {
         store: Store,
         settings: &Settings,
         workspaces: PathBuf,
+        private_dirs: [PathBuf; 3],
         factory: Option<Box<dyn HarnessFactory>>,
     ) -> io::Result<Arc<Self>> {
+        let workspaces = Workspaces::new(
+            workspaces,
+            settings.workspaces_root.as_deref(),
+            private_dirs,
+        )?;
         recover(&store).map_err(io::Error::other)?;
         let (events, rx) = mpsc::channel();
         let secrets = Arc::new(Secrets::default());
@@ -261,6 +271,8 @@ impl ServiceBackend {
                         self.handle_event(live, sid, event);
                     }
                 }
+            } else {
+                live.session_cwds.remove(sid);
             }
             self.ready.notify_all();
         }
@@ -476,6 +488,7 @@ impl Backend for ServiceBackend {
         };
         result.map_err(|e| match e {
             storage::Error::Rejected(r) => r.into(),
+            storage::Error::Workspace { reason, message } => Failure::WithMessage(reason, message),
             storage::Error::Conflict => ErrorReason::Conflict.into(),
             storage::Error::InvalidCursor => ErrorReason::InvalidParams.into(),
             storage::Error::CursorExpired { oldest, high } => {

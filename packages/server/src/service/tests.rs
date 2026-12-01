@@ -2,6 +2,22 @@ use super::*;
 use crate::backend::Outbound;
 use std::time::Duration;
 
+mod workspace_tests;
+
+fn test_service(
+    root: &std::path::Path,
+    settings: &Settings,
+    factory: Option<Box<dyn HarnessFactory>>,
+) -> io::Result<Arc<ServiceBackend>> {
+    ServiceBackend::new(
+        Store::open_in(&root.join("state"), settings).unwrap(),
+        settings,
+        root.join("workspaces"),
+        [root.join("run"), root.join("config"), root.join("state")],
+        factory,
+    )
+}
+
 struct Factory(mpsc::Sender<EventSink>, mpsc::Sender<(String, Reply)>);
 struct Process(mpsc::Sender<(String, Reply)>, Option<Gate>);
 struct Gate {
@@ -24,13 +40,7 @@ impl Process {
 fn an_overflowing_subscriber_can_resume_from_its_applied_cursor() {
     let root = tempfile::tempdir().unwrap();
     let settings = Settings::default();
-    let service = ServiceBackend::new(
-        Store::open_in(root.path(), &settings).unwrap(),
-        &settings,
-        root.path().join("workspaces"),
-        None,
-    )
-    .unwrap();
+    let service = test_service(root.path(), &settings, None).unwrap();
     let peer = Peer {
         id: 1,
         role: Role::Browser,
@@ -123,10 +133,9 @@ async fn withdrawal_reveals_waiting_input_and_secret_is_delivered_only_to_its_ca
     let settings = Settings::default();
     let (started, process) = mpsc::channel();
     let (replies, received) = mpsc::channel();
-    let backend = ServiceBackend::new(
-        Store::open_in(dir.path(), &settings).unwrap(),
+    let backend = test_service(
+        dir.path(),
         &settings,
-        dir.path().join("workspaces"),
         Some(Box::new(Factory(started, replies))),
     )
     .unwrap();
@@ -264,7 +273,7 @@ async fn withdrawal_reveals_waiting_input_and_secret_is_delivered_only_to_its_ca
     })
     .await
     .unwrap();
-    for file in std::fs::read_dir(dir.path()).unwrap() {
+    for file in std::fs::read_dir(dir.path().join("state")).unwrap() {
         let path = file.unwrap().path();
         if path.is_file() {
             let bytes = std::fs::read(path).unwrap();
@@ -312,13 +321,7 @@ fn slow_start_releases_writer_and_live_lock() {
         Mutex::new(gate),
         Factory(events, mpsc::channel().0),
     );
-    let backend = ServiceBackend::new(
-        Store::open_in(dir.path(), &settings).unwrap(),
-        &settings,
-        dir.path().into(),
-        Some(Box::new(factory)),
-    )
-    .unwrap();
+    let backend = test_service(dir.path(), &settings, Some(Box::new(factory))).unwrap();
     let peer = Peer {
         id: 1,
         role: Role::Browser,
@@ -381,10 +384,9 @@ fn command_output_measurement() {
         settings.output_batch_bytes = bytes.parse().unwrap();
     }
     let (tx, rx) = mpsc::channel();
-    let backend = ServiceBackend::new(
-        Store::open_in(dir.path(), &settings).unwrap(),
+    let backend = test_service(
+        dir.path(),
         &settings,
-        dir.path().into(),
         Some(Box::new(Factory(tx, mpsc::channel().0))),
     )
     .unwrap();
@@ -487,10 +489,9 @@ fn split_credentials_are_filtered_in_live_deltas_replay_and_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let settings = Settings::default();
     let (tx, rx) = mpsc::channel();
-    let backend = ServiceBackend::new(
-        Store::open_in(dir.path(), &settings).unwrap(),
+    let backend = test_service(
+        dir.path(),
         &settings,
-        dir.path().into(),
         Some(Box::new(Factory(tx, mpsc::channel().0))),
     )
     .unwrap();
@@ -589,16 +590,15 @@ fn split_credentials_are_filtered_in_live_deltas_replay_and_snapshot() {
 #[ignore = "uses the locally installed pinned Codex; no model turn"]
 fn real_codex_handshake_and_finish() {
     let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
     #[cfg(windows)]
     let _evidence =
-        crate::windows_evidence::SandboxEvidence::new(dir.path(), &dir.path().join("codex"))
-            .unwrap();
+        crate::windows_evidence::SandboxEvidence::new(dir.path(), &state.join("codex")).unwrap();
     let settings = Settings::default();
-    let backend = ServiceBackend::new(
-        Store::open_in(dir.path(), &settings).unwrap(),
+    let backend = test_service(
+        dir.path(),
         &settings,
-        dir.path().into(),
-        Some(Box::new(settings.codex_factory(dir.path()))),
+        Some(Box::new(settings.codex_factory(&state))),
     )
     .unwrap();
     let peer = Peer {
@@ -619,10 +619,10 @@ fn real_codex_handshake_and_finish() {
     let session = backend
         .call(peer, Method::SessionOpen, args.clone())
         .unwrap();
-    assert!(!dir.path().join("codex/config.toml").exists());
+    assert!(!state.join("codex/config.toml").exists());
     assert_eq!(session["state"], "idle", "{}", session["error"]);
     assert_eq!(session["harnessVersion"], "0.162.1");
-    assert!(dir.path().join("codex").is_dir());
+    assert!(state.join("codex").is_dir());
     assert_eq!(
         backend.call(peer, Method::SessionFinish, args).unwrap()["state"],
         "completed"
@@ -636,11 +636,10 @@ fn configured_cli_version_mismatch_is_a_failed_session_with_both_versions() {
         codex_path: "node".into(),
         ..Default::default()
     };
-    let backend = ServiceBackend::new(
-        Store::open_in(dir.path(), &settings).unwrap(),
+    let backend = test_service(
+        dir.path(),
         &settings,
-        dir.path().into(),
-        Some(Box::new(settings.codex_factory(dir.path()))),
+        Some(Box::new(settings.codex_factory(&dir.path().join("state")))),
     )
     .unwrap();
     let peer = Peer {
@@ -707,13 +706,7 @@ fn slow_finish_and_interrupt_allow_other_clients_to_read_and_write() {
             entered,
             release: waiting,
         })));
-        let server = ServiceBackend::new(
-            Store::open_in(dir.path(), &settings).unwrap(),
-            &settings,
-            dir.path().into(),
-            Some(Box::new(factory)),
-        )
-        .unwrap();
+        let server = test_service(dir.path(), &settings, Some(Box::new(factory))).unwrap();
         let id = || Uuid::new_v4().to_string();
         let (task, session, turn) = (id(), id(), id());
         let owner = Peer {
@@ -803,10 +796,9 @@ async fn crash_marks_only_unconfirmed_decisions_unknown_and_never_replays_them()
     let settings = Settings::default();
     let (started, process) = mpsc::channel();
     let (replies, received) = mpsc::channel();
-    let backend = ServiceBackend::new(
-        Store::open_in(dir.path(), &settings).unwrap(),
+    let backend = test_service(
+        dir.path(),
         &settings,
-        dir.path().join("workspaces"),
         Some(Box::new(Factory(started, replies))),
     )
     .unwrap();

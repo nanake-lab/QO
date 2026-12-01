@@ -18,6 +18,7 @@ pub struct Peer {
 #[derive(Debug, PartialEq)]
 pub enum Failure {
     Reason(ErrorReason),
+    WithMessage(ErrorReason, &'static str),
     CursorExpired { oldest: u64, high: u64 },
 }
 
@@ -30,6 +31,9 @@ impl From<ErrorReason> for Failure {
 impl Failure {
     pub(crate) fn wire(self) -> Value {
         let (reason, data) = match self {
+            Self::WithMessage(reason, message) => {
+                return json!({"code":reason.code(),"message":message,"data":{"reason":reason}});
+            }
             Self::Reason(reason) => (reason, json!({"reason":reason})),
             Self::CursorExpired { oldest, high } => (
                 ErrorReason::CursorExpired,

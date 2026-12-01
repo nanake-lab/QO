@@ -128,3 +128,44 @@ fn zero_event_limits_are_rejected_before_startup() {
         assert!(startup_error(root.path(), command).contains(field));
     }
 }
+
+#[test]
+fn managed_root_must_be_disjoint_from_each_private_directory() {
+    for (name, windows, unix) in [
+        ("runtime", "QO/run", "run/qo"),
+        ("config", "QO/config", "config/qo"),
+        ("state", "QO/state", "state/qo"),
+    ] {
+        for placement in ["inside", "equal", "ancestor"] {
+            let root = tempfile::tempdir().unwrap();
+            let command = TARGET.command(root.path(), 47261, Default::default());
+            let private = root.path().join(if cfg!(windows) { windows } else { unix });
+            let managed = match placement {
+                "inside" => private.join("nested"),
+                "equal" => private.clone(),
+                _ => private.parent().unwrap().to_owned(),
+            };
+            let config = root.path().join(if cfg!(windows) {
+                "QO/config"
+            } else {
+                "config/qo"
+            });
+            fs::write(
+                config.join("settings.json"),
+                serde_json::json!({"workspacesRoot": managed}).to_string(),
+            )
+            .unwrap();
+            let error = startup_error(root.path(), command);
+            // On Windows the common parent includes all three, checked in runtime/config/state order.
+            let expected = if cfg!(windows) && placement == "ancestor" {
+                "runtime"
+            } else {
+                name
+            };
+            assert!(
+                error.contains("workspacesRoot") && error.contains(expected),
+                "{error}"
+            );
+        }
+    }
+}

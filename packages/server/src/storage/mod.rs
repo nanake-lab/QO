@@ -29,6 +29,11 @@ pub enum Error {
     InvalidEvent,
     #[error("RPC rejected: {0:?}")]
     Rejected(qo_protocol::ErrorReason),
+    #[error("{message}")]
+    Workspace {
+        reason: qo_protocol::ErrorReason,
+        message: &'static str,
+    },
 }
 impl From<qo_protocol::ErrorReason> for Error {
     fn from(reason: qo_protocol::ErrorReason) -> Self {

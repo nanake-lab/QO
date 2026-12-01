@@ -211,6 +211,7 @@ async fn main() -> io::Result<()> {
                 store,
                 settings,
                 root.join("workspaces"),
+                [root.join("run"), root.join("config"), state_path.clone()],
                 Some(Box::new(Scripted::default())),
             )?;
             if o.seed {

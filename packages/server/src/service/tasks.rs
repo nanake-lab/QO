@@ -1,5 +1,6 @@
 use super::*;
 use sha2::{Digest as _, Sha256};
+use std::path::Path;
 use subtle::ConstantTimeEq;
 
 impl ServiceBackend {
@@ -54,7 +55,9 @@ impl ServiceBackend {
                 return Err(ErrorReason::Conflict.into());
             }
             let value = match m {
-                Method::TaskCreate => self.create_task(c, peer, decode(p.clone())?, params_hash)?,
+                Method::TaskCreate => {
+                    self.create_task(c, &l, peer, decode(p.clone())?, params_hash)?
+                }
                 Method::TurnStart => self.start_turn(c, decode(p.clone())?)?,
                 Method::TurnAppend => {
                     let args: TurnAppendParams = decode(p.clone())?;
@@ -106,11 +109,23 @@ impl ServiceBackend {
     fn create_task(
         &self,
         c: &mut Change<'_, '_>,
+        live: &Live,
         peer: Peer,
         args: TaskCreateParams,
         params_hash: [u8; 32],
     ) -> Result<Value> {
         let id = &args.task_id;
+        let managed = args.cwd.is_none();
+        let mut forbidden_roots = args.forbidden_roots.unwrap_or_default();
+        let cwd = match args.cwd {
+            Some(path) => path,
+            None => workspace::ordinary(&self.workspaces.root.join(id))?,
+        };
+        self.checked_paths(c.tx, live, id, &cwd, managed, &forbidden_roots)?;
+        let cwd = workspace::ordinary(Path::new(&cwd))?;
+        for root in &mut forbidden_roots {
+            *root = workspace::ordinary(Path::new(root))?;
+        }
         c.tx.insert_owner(
             id,
             &storage::Owner {
@@ -122,17 +137,8 @@ impl ServiceBackend {
             task_id: id.clone(),
             name: self.secrets.text(&args.name),
             group: args.group.as_deref().map(|s| self.secrets.text(s)),
-            cwd: args
-                .cwd
-                .as_deref()
-                .map(|s| self.secrets.text(s))
-                .unwrap_or_else(|| self.workspaces.join(id).to_string_lossy().into_owned()),
-            forbidden_roots: args
-                .forbidden_roots
-                .unwrap_or_default()
-                .iter()
-                .map(|s| self.secrets.text(s))
-                .collect(),
+            cwd,
+            forbidden_roots,
             created_by: if peer.role == Role::Browser {
                 Creator::Ui
             } else {
@@ -142,6 +148,34 @@ impl ServiceBackend {
             created_at: now(),
             closed_at: None,
         })
+    }
+    fn checked_paths(
+        &self,
+        db: &View<'_>,
+        live: &Live,
+        id: &str,
+        cwd: &str,
+        managed: bool,
+        forbidden: &[String],
+    ) -> Result<(String, Vec<String>)> {
+        let other = db
+            .db
+            .prepare("SELECT body ->> '$.cwd' FROM tasks WHERE state='open' AND id<>?")?
+            .query_map([id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let running = live
+            .session_cwds
+            .values()
+            .filter(|(task, _)| task != id)
+            .map(|(_, path)| path);
+        self.workspaces.check(
+            Path::new(cwd),
+            managed,
+            forbidden,
+            &other,
+            running,
+            &self.secrets,
+        )
     }
     pub(super) fn open_session(&self, peer: Peer, args: Value) -> Result<Value> {
         let fingerprint = hash(&args);
@@ -162,7 +196,7 @@ impl ServiceBackend {
             if issued(c.tx, &args.session_id)? {
                 return Err(ErrorReason::Conflict.into());
             }
-            let task: Task = object(c.tx, Projection::Task, &args.task_id)?;
+            let mut task: Task = object(c.tx, Projection::Task, &args.task_id)?;
             if task.state != TaskState::Open {
                 return Err(ErrorReason::Conflict.into());
             }
@@ -186,9 +220,34 @@ impl ServiceBackend {
             };
             let pending = c.session(&s)?;
             c.tx.record_reply(&key, &pending)?;
+            let managed = self
+                .workspaces
+                .is_default_cwd(&task.task_id, Path::new(&task.cwd));
+            match self.checked_paths(
+                c.tx,
+                &live,
+                &task.task_id,
+                &task.cwd,
+                managed,
+                &task.forbidden_roots,
+            ) {
+                Ok((cwd, roots)) => {
+                    task.cwd = cwd;
+                    task.forbidden_roots = roots;
+                }
+                Err(storage::Error::Workspace { message, .. }) => {
+                    c.end(s, SessionState::Failed, Some(message.into()), None)?;
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
             Ok(Some(task))
         })?;
         if let Some(task) = task {
+            live.session_cwds.insert(
+                args.session_id.clone(),
+                (task.task_id.clone(), PathBuf::from(&task.cwd)),
+            );
             let mut sink = EventSink::new(args.session_id.clone(), self.events.clone());
             sink.secrets = self.secrets.clone();
             live.starting

@@ -3,6 +3,28 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+pub fn working_directories(target: &dyn Target) {
+    let s = Instance::start(target, Default::default());
+    let mut ui = s.ui();
+    let forbidden = s.root().join("excluded");
+    let child = forbidden.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let before = ui.state();
+    let task = id();
+    ui.reject(
+        "task.create",
+        json!({"taskId":task,"name":"Workspace","cwd":child,"forbiddenRoots":[forbidden]}),
+        "invalid_params",
+    );
+    assert_eq!(ui.state(), before);
+    let created = ui.call("task.create", json!({"taskId":task,"name":"Workspace"}));
+    let cwd = created["cwd"].as_str().unwrap();
+    let path = std::path::Path::new(cwd);
+    assert!(path.is_absolute() && path.is_dir());
+    assert!(!cwd.starts_with(r"\\?\"));
+    assert_eq!(path.file_name().unwrap().to_str(), Some(task.as_str()));
+}
+
 fn forbidden_changes(c: &mut Client, task: &str, session: &str, turn: &str, can_cancel: bool) {
     for (method, p) in mutations(task, session, turn) {
         if method != "session.cancel" || !can_cancel {

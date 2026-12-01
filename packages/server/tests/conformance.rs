@@ -3,6 +3,10 @@ use qo_conformance::Real as Target;
 #[cfg(feature = "test-harness")]
 use qo_conformance::ScriptedReal as Target;
 const TARGET: Target = Target(env!("CARGO_BIN_EXE_qo-server"));
+#[test]
+fn working_directories() {
+    qo_conformance::tasks::working_directories(&TARGET);
+}
 mod connection {
     use super::TARGET;
     #[test]
