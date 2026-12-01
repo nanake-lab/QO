@@ -203,7 +203,11 @@ fn restart_recreates_only_the_current_default_path() {
     assert!(default_path.is_dir());
 
     let mut same = task(json!({}));
-    let same_path = root.join("custom").join(same["taskId"].as_str().unwrap());
+    // The temp directory may use an 8.3 alias on Windows. This case declares the exact default spelling.
+    let same_path = service
+        .workspaces
+        .root
+        .join(same["taskId"].as_str().unwrap());
     fs::create_dir(&same_path).unwrap();
     same["cwd"] = json!(same_path);
     service.call(UI, Method::TaskCreate, same.clone()).unwrap();
@@ -229,7 +233,12 @@ fn restart_recreates_only_the_current_default_path() {
     assert!(!other_path.exists());
     assert!(launches.try_recv().is_err());
     for (task, path) in [(&default_task, &default_path), (&same, &same_path)] {
-        assert_eq!(open(&service, task)["state"], "idle");
+        let session = open(&service, task);
+        assert_eq!(
+            session["state"], "idle",
+            "session error: {}",
+            session["error"]
+        );
         assert!(path.is_dir());
         launches.try_recv().unwrap();
     }
@@ -248,7 +257,12 @@ fn restart_recreates_only_the_current_default_path() {
     assert!(!default_path.exists());
     assert!(launches.try_recv().is_err());
     // Existing directories at the old root remain usable.
-    assert_eq!(open(&service, &same)["state"], "idle");
+    let session = open(&service, &same);
+    assert_eq!(
+        session["state"], "idle",
+        "session error: {}",
+        session["error"]
+    );
 }
 
 #[cfg(unix)]
