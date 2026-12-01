@@ -86,11 +86,11 @@ fn newer_database_stops_real_service_before_discovery() {
     });
     fs::create_dir_all(&state).unwrap();
     let db = rusqlite::Connection::open(state.join("qo.sqlite3")).unwrap();
-    db.execute_batch("PRAGMA user_version = 4").unwrap();
+    db.execute_batch("PRAGMA user_version = 3").unwrap();
     drop(db);
     let error = startup_error(root.path(), isolated(root.path(), SERVER));
     assert!(
-        error.contains("Version(4)") || error.contains("database version 4"),
+        error.contains("Version(3)") || error.contains("database version 3"),
         "{error}"
     );
 }

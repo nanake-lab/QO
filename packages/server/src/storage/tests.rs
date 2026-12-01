@@ -63,7 +63,6 @@ fn restart_preserves_private_indexes_and_original_replies() -> Result<()> {
     let settings = Settings::default();
     let store = Store::open_in(dir.path(), &settings)?;
     let owner = Owner {
-        managed_cwd: Some(false),
         key_hash: Some([1; 32]),
         creation_hash: [2; 32],
     };
@@ -311,14 +310,14 @@ fn usage_dimensions_replace_only_the_matching_snapshot() -> Result<()> {
 fn refuses_newer_schema_without_modifying_it() -> Result<()> {
     let dir = tempdir()?;
     let db = Connection::open(dir.path().join("qo.sqlite3"))?;
-    db.execute_batch("PRAGMA user_version=4")?;
+    db.execute_batch("PRAGMA user_version=3")?;
     assert!(matches!(
         Store::open_in(dir.path(), &Settings::default()),
-        Err(Error::Version(4))
+        Err(Error::Version(3))
     ));
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        4
+        3
     );
     Ok(())
 }

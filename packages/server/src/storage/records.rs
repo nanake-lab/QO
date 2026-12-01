@@ -4,7 +4,6 @@ use serde_json::Value;
 
 #[derive(Debug, PartialEq)]
 pub struct Owner {
-    pub managed_cwd: Option<bool>,
     pub key_hash: Option<[u8; 32]>,
     pub creation_hash: [u8; 32],
 }
@@ -43,11 +42,10 @@ impl View<'_> {
         Ok(self
             .db
             .query_row(
-                "SELECT key_hash,creation_hash,managed_cwd FROM owners WHERE task=?",
+                "SELECT key_hash,creation_hash FROM owners WHERE task=?",
                 [task],
                 |r| {
                     Ok(Owner {
-                        managed_cwd: r.get(2)?,
                         key_hash: r.get(0)?,
                         creation_hash: r.get(1)?,
                     })
@@ -110,8 +108,8 @@ impl View<'_> {
 impl Write<'_> {
     pub fn insert_owner(&self, task: &str, owner: &Owner) -> Result<()> {
         self.db.execute(
-            "INSERT INTO owners (task,key_hash,creation_hash,managed_cwd) VALUES (?,?,?,?)",
-            params![task, owner.key_hash, owner.creation_hash, owner.managed_cwd],
+            "INSERT INTO owners (task,key_hash,creation_hash) VALUES (?,?,?)",
+            params![task, owner.key_hash, owner.creation_hash],
         )?;
         Ok(())
     }

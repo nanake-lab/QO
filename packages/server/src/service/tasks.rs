@@ -3,23 +3,6 @@ use sha2::{Digest as _, Sha256};
 use std::path::Path;
 use subtle::ConstantTimeEq;
 
-// V2 preserved the request hash but not the cwd origin. An explicit cwd can have exactly
-// the default spelling. Only recreate a directory when the original request proves it.
-fn legacy_default(task: &Task, fingerprint: &[u8; 32], owner_key: Option<&str>) -> bool {
-    let mut request = json!({"taskId":task.task_id,"name":task.name});
-    if let Some(group) = &task.group {
-        request["group"] = json!(group);
-    }
-    if let Some(key) = owner_key {
-        request["ownerKey"] = json!(key);
-    }
-    if task.forbidden_roots.is_empty() && hash(&request) == *fingerprint {
-        return true;
-    }
-    request["forbiddenRoots"] = json!(task.forbidden_roots);
-    hash(&request) == *fingerprint
-}
-
 impl ServiceBackend {
     pub(super) fn write_once(
         &self,
@@ -66,12 +49,6 @@ impl ServiceBackend {
                 params_hash: &params_hash,
             };
             if let Some(first) = c.tx.first_reply(&key)? {
-                if m == Method::TaskCreate {
-                    c.tx.db.execute(
-                        "UPDATE owners SET managed_cwd=?2 WHERE task=?1 AND managed_cwd IS NULL",
-                        rusqlite::params![task, p.get("cwd").is_none()],
-                    )?;
-                }
                 return Ok((first, false));
             }
             if issued(c.tx, id)? {
@@ -152,7 +129,6 @@ impl ServiceBackend {
         c.tx.insert_owner(
             id,
             &storage::Owner {
-                managed_cwd: Some(managed),
                 key_hash: args.owner_key.map(|k| Sha256::digest(k).into()),
                 creation_hash: params_hash,
             },
@@ -244,10 +220,9 @@ impl ServiceBackend {
             };
             let pending = c.session(&s)?;
             c.tx.record_reply(&key, &pending)?;
-            let owner = c.tx.owner(&task.task_id)?.ok_or(ErrorReason::NotFound)?;
-            let managed = owner.managed_cwd.unwrap_or_else(|| {
-                owner.key_hash.is_none() && legacy_default(&task, &owner.creation_hash, None)
-            });
+            let managed = self
+                .workspaces
+                .is_default_cwd(&task.task_id, Path::new(&task.cwd));
             match self.checked_paths(
                 c.tx,
                 &live,
@@ -314,20 +289,13 @@ impl ServiceBackend {
         if peer.role != Role::External {
             return Err(ErrorReason::Forbidden.into());
         }
-        let t: Task = self.store.write(|db| {
+        let t: Task = self.store.read(|db| {
             let owner = db.owner(&p.task_id)?.ok_or(ErrorReason::NotFound)?;
-            let digest: [u8; 32] = Sha256::digest(&p.owner_key).into();
+            let digest: [u8; 32] = Sha256::digest(p.owner_key).into();
             if !owner.key_hash.is_some_and(|k| bool::from(k.ct_eq(&digest))) {
                 return Err(ErrorReason::Forbidden.into());
             }
-            let task = object(db, Projection::Task, &p.task_id)?;
-            if owner.managed_cwd.is_none()
-                && legacy_default(&task, &owner.creation_hash, Some(&p.owner_key))
-            {
-                db.db
-                    .execute("UPDATE owners SET managed_cwd=1 WHERE task=?", [&p.task_id])?;
-            }
-            Ok(task)
+            object(db, Projection::Task, &p.task_id)
         })?;
         l.holders.insert(p.task_id.clone(), peer.id);
         self.send_pending(l, peer, Some(&p.task_id))?;

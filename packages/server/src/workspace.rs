@@ -138,6 +138,11 @@ impl Workspaces {
         Ok(Self { root, private })
     }
 
+    pub fn is_default_cwd(&self, id: &str, cwd: &Path) -> bool {
+        let expected = self.root.join(id);
+        within(cwd, &expected) && within(&expected, cwd)
+    }
+
     pub fn check<'a>(
         &self,
         cwd: &Path,
@@ -160,7 +165,7 @@ impl Workspaces {
         if !cwd.is_absolute() {
             return Err(invalid("cwd must be absolute"));
         }
-        // A legacy task may predate the creation of the managed root itself.
+        // The managed root itself may have been removed since startup.
         let (candidate, missing) = match real(cwd) {
             Ok(path) if path.is_dir() => (path, false),
             Ok(_) => return Err(invalid("cwd is not a directory")),

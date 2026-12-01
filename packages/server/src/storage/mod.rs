@@ -60,22 +60,19 @@ impl Store {
         let path = dir.join("qo.sqlite3");
         let mut db = Connection::open(&path)?;
         let version = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if !matches!(version, 0..=3) {
+        if !matches!(version, 0..=2) {
             return Err(Error::Version(version));
         }
         let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         if mode != "wal" {
             return Err(std::io::Error::other("SQLite WAL unavailable").into());
         }
-        if version < 3 {
+        if version < 2 {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if version == 0 {
                 tx.execute_batch(include_str!("v1.sql"))?;
             }
-            if version < 2 {
-                tx.execute_batch(include_str!("v2.sql"))?;
-            }
-            tx.execute_batch(include_str!("v3.sql"))?;
+            tx.execute_batch(include_str!("v2.sql"))?;
             tx.commit()?;
         }
         let store = Self {

@@ -177,163 +177,78 @@ fn windows_verbatim_inputs_are_published_as_ordinary_paths_and_reserve_all_casin
 }
 
 #[test]
-fn restart_recreates_only_managed_directories_even_if_the_setting_changes() {
+fn restart_recreates_only_the_current_default_path() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let settings = Settings {
         workspaces_root: Some(root.join("custom")),
         ..Settings::default()
     };
-    let service = test_service(root, &settings, None).unwrap();
-    let managed = service
+    let (started, launches) = mpsc::channel();
+    let start = |settings: &Settings| {
+        test_service(
+            root,
+            settings,
+            Some(Box::new(Factory(started.clone(), mpsc::channel().0))),
+        )
+        .unwrap()
+    };
+    let service = start(&settings);
+    let default_task = service
         .call(UI, Method::TaskCreate, task(json!({})))
         .unwrap();
-    let managed_path = root
+    let default_path = root
         .join("custom")
-        .join(managed["taskId"].as_str().unwrap());
-    assert!(managed_path.is_dir());
-    assert_eq!(
-        fs::canonicalize(&managed_path).unwrap(),
-        fs::canonicalize(managed["cwd"].as_str().unwrap()).unwrap()
-    );
-    let mut declared = task(json!({}));
-    let declared_path = root
-        .join("custom")
-        .join(declared["taskId"].as_str().unwrap());
-    fs::create_dir(&declared_path).unwrap();
-    declared["cwd"] = json!(declared_path);
-    service
-        .call(UI, Method::TaskCreate, declared.clone())
+        .join(default_task["taskId"].as_str().unwrap());
+    assert!(default_path.is_dir());
+
+    let mut same = task(json!({}));
+    let same_path = root.join("custom").join(same["taskId"].as_str().unwrap());
+    fs::create_dir(&same_path).unwrap();
+    same["cwd"] = json!(same_path);
+    service.call(UI, Method::TaskCreate, same.clone()).unwrap();
+    let other_path = root.join("declared");
+    fs::create_dir(&other_path).unwrap();
+    let other = service
+        .call(UI, Method::TaskCreate, task(json!({"cwd":other_path})))
         .unwrap();
     drop(service);
-    fs::remove_dir(&managed_path).unwrap();
-    fs::remove_dir(&declared_path).unwrap();
-    let (started, launches) = mpsc::channel();
-    let service = test_service(
-        root,
-        &Settings::default(),
-        Some(Box::new(Factory(started, mpsc::channel().0))),
-    )
-    .unwrap();
-    let failed = open(&service, &declared);
-    assert_eq!(failed["state"], "failed");
-    assert!(failed["error"].as_str().unwrap().contains("cwd"));
-    assert!(!declared_path.exists());
-    assert!(launches.try_recv().is_err());
-    assert_eq!(open(&service, &managed)["state"], "idle");
-    assert!(managed_path.is_dir());
-    assert!(launches.try_recv().is_ok());
-}
-
-#[test]
-fn v2_upgrade_distinguishes_declared_and_default_cwds_with_identical_layout() {
-    use sha2::Digest as _;
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    fs::create_dir(&state).unwrap();
-    let db = rusqlite::Connection::open(state.join("qo.sqlite3")).unwrap();
-    db.execute_batch(include_str!("../../storage/v1.sql"))
-        .unwrap();
-    db.execute_batch(include_str!("../../storage/v2.sql"))
-        .unwrap();
-    let old_root = dir.path().join("old-workspaces");
-    let key = "ac".repeat(32);
-    let mut tasks = Vec::new();
-    for (managed, external) in [(true, false), (false, false), (true, true), (false, true)] {
-        let mut args = task(json!({"group":"legacy"}));
-        let id = args["taskId"].as_str().unwrap().to_owned();
-        let cwd = old_root.join(&id);
-        if !managed {
-            args["cwd"] = json!(cwd);
-        }
-        if external {
-            args["ownerKey"] = json!(key);
-            args["forbiddenRoots"] = json!([]);
-        }
-        let body = json!({"taskId":id,"group":"legacy","name":"workspace","cwd":cwd,"forbiddenRoots":[],
-            "createdBy":if external {"external"} else {"ui"},"state":"open","createdAt":now()});
-        let key_hash = external.then(|| sha2::Sha256::digest(&key).to_vec());
-        db.execute("INSERT INTO tasks(body) VALUES (?)", [&body])
-            .unwrap();
-        db.execute(
-            "INSERT INTO owners(task,key_hash,creation_hash) VALUES (?,?,?)",
-            rusqlite::params![id, key_hash, hash(&args)],
-        )
-        .unwrap();
-        tasks.push((id, cwd, managed, external));
+    for path in [&default_path, &same_path, &other_path] {
+        fs::remove_dir(path).unwrap();
     }
-    drop(db);
-    let (started, _launches) = mpsc::channel();
-    let service = test_service(
-        dir.path(),
-        &Settings::default(),
-        Some(Box::new(Factory(started, mpsc::channel().0))),
-    )
-    .unwrap();
-    for (id, cwd, managed, external) in tasks {
-        let peer = if external {
-            Peer {
-                id: 2,
-                role: Role::External,
-            }
-        } else {
-            UI
-        };
-        if external {
-            service
-                .call(
-                    peer,
-                    Method::TaskAttach,
-                    json!({"taskId":id, "ownerKey":key}),
-                )
-                .unwrap();
-        }
-        let session = service
-            .call(
-                peer,
-                Method::SessionOpen,
-                json!({"taskId":id,"sessionId":Uuid::new_v4().to_string()}),
-            )
-            .unwrap();
-        assert_eq!(session["state"], if managed { "idle" } else { "failed" });
-        assert_eq!(cwd.is_dir(), managed);
-    }
-}
 
-#[test]
-fn an_exact_create_retry_recovers_a_legacy_directory_with_a_redacted_task_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let (started, _launches) = mpsc::channel();
-    let service = test_service(
-        dir.path(),
-        &Settings::default(),
-        Some(Box::new(Factory(started, mpsc::channel().0))),
-    )
-    .unwrap();
-    service.remember_secret("test-private-name");
-    let args = task(json!({"name":"test-private-name"}));
-    let created = service.call(UI, Method::TaskCreate, args.clone()).unwrap();
-    assert_eq!(created["name"], "[redacted]");
-    service
-        .store
-        .write(|db| {
-            db.db.execute(
-                "UPDATE owners SET managed_cwd=NULL WHERE task=?",
-                [args["taskId"].as_str().unwrap()],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    fs::remove_dir(created["cwd"].as_str().unwrap()).unwrap();
-    let failed = open(&service, &created);
+    let service = start(&settings);
+    let failed = open(&service, &other);
     assert_eq!(failed["state"], "failed");
-    assert_eq!(service.call(UI, Method::TaskCreate, args).unwrap(), created);
-    assert_eq!(open(&service, &created)["state"], "idle");
-    let replay = json!({"taskId":created["taskId"],"sessionId":failed["sessionId"]});
-    assert_eq!(
-        service.call(UI, Method::SessionOpen, replay).unwrap(),
-        failed
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("cwd does not exist")
     );
+    assert!(!other_path.exists());
+    assert!(launches.try_recv().is_err());
+    for (task, path) in [(&default_task, &default_path), (&same, &same_path)] {
+        assert_eq!(open(&service, task)["state"], "idle");
+        assert!(path.is_dir());
+        launches.try_recv().unwrap();
+    }
+    drop(service);
+
+    fs::remove_dir(&default_path).unwrap();
+    let service = start(&Settings::default());
+    let failed = open(&service, &default_task);
+    assert_eq!(failed["state"], "failed");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("cwd does not exist")
+    );
+    assert!(!default_path.exists());
+    assert!(launches.try_recv().is_err());
+    // Existing directories at the old root remain usable.
+    assert_eq!(open(&service, &same)["state"], "idle");
 }
 
 #[cfg(unix)]
