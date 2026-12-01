@@ -127,6 +127,29 @@ pub fn negotiation_and_roles(target: &dyn Target) {
     s.ui().reject("ui.loginLink", json!({}), "forbidden");
 }
 
+pub fn get_queries_preserve_state(target: &dyn Target) {
+    let s = Instance::start(target, Options::default());
+    let mut client = s.native();
+    let task = crate::native_task(&s, &mut client);
+    let before = client.state();
+    let authority = format!("127.0.0.1:{}", s.port);
+    let headers = [("Host", authority.as_str())];
+    for (path, status) in [
+        ("/", 200),
+        ("/index.html", 200),
+        ("/auth/exchange", 405),
+        ("/approval.decide", 404),
+        ("/session.cancel", 404),
+    ] {
+        let query =
+            format!("GET {path}?taskId={task}&method=task.close&choice=allow_once&login=example");
+        let (actual, cookie) = http(s.port, &query, &headers, "");
+        assert_eq!(actual, status, "{path}");
+        assert!(cookie.is_none(), "{path}");
+    }
+    assert_eq!(client.state(), before); // Includes the event cursor.
+}
+
 pub fn restart_and_single_use(target: &dyn Target) {
     let mut s = Instance::start(target, Options::default());
     let code = s.login_code();

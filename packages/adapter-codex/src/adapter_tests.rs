@@ -148,7 +148,7 @@ fn tree_termination_closes_a_grandchild_pipe() {
     let mut cmd = Command::new("node");
     cmd.args(["-e",r#"require('node:child_process').spawn(process.execPath,['-e',"console.log('ready');setTimeout(()=>{},12000)"],{stdio:['ignore',1,2]})"#]).stdout(Stdio::piped());
     let mut tree = Tree::spawn(cmd).unwrap();
-    let out = tree.child().stdout.take().unwrap();
+    let out = tree.take_stdout().unwrap();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut reader = BufReader::new(out);
@@ -192,7 +192,7 @@ else {assert.deepEqual(v,{id:'callback',error:{code:-32601,message:'unsupported 
     assert!(
         matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap().1,HarnessEvent::Failed(reason) if reason=="unsupported Codex callback")
     );
-    assert!(proc.tree.lock().unwrap().child().wait().unwrap().success());
+    assert!(proc.tree.lock().unwrap().wait().unwrap().success());
 }
 
 #[test]
@@ -413,10 +413,7 @@ fn recorded_owner_callbacks() {
                     break;
                 }
                 HarnessEvent::Exited => {
-                    assert_eq!(
-                        proc.tree.lock().unwrap().child().wait().unwrap().code(),
-                        Some(23)
-                    );
+                    assert_eq!(proc.tree.lock().unwrap().wait().unwrap().code(), Some(23));
                     sequence.push("exit".into());
                     break;
                 }

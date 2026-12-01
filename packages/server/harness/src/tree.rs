@@ -1,6 +1,6 @@
 use std::{
     io,
-    process::{Child, Command},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus},
 };
 
 pub struct Tree {
@@ -65,6 +65,7 @@ mod windows {
                 _job: job,
                 killed: false,
             };
+            crate::windows_peer::register_job(&tree._job)?;
             let snapshot = handle(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0))?;
             let mut entry: THREADENTRY32 = zeroed();
             entry.dwSize = size_of::<THREADENTRY32>() as u32;
@@ -85,59 +86,59 @@ mod windows {
 }
 impl Tree {
     pub fn spawn(mut cmd: Command) -> io::Result<Self> {
-        #[cfg(windows)]
-        {
-            windows::spawn(&mut cmd)
-        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let parent = libc::getpid();
-                cmd.pre_exec(move || {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if libc::getppid() != parent {
-                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                    }
-                    Ok(())
-                });
-            }
-            #[cfg(target_os = "linux")]
-            {
-                // PDEATHSIG watches the creating thread. A blocking-pool worker can retire early.
-                let (ready, result) = std::sync::mpsc::sync_channel(1);
-                let (parent_thread, lifetime) = std::sync::mpsc::channel();
-                std::thread::Builder::new()
-                    .name("codex-parent".into())
-                    .spawn(move || {
-                        if ready.send(cmd.spawn()).is_ok() {
-                            let _ = lifetime.recv();
-                        }
-                    })?;
-                let child = result
-                    .recv()
-                    .map_err(|_| io::Error::other("Codex launcher stopped"))??;
-                Ok(Self {
-                    child,
-                    killed: false,
-                    _parent_thread: parent_thread,
-                })
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                Ok(Self {
-                    child: cmd.spawn()?,
-                    killed: false,
-                })
-            }
+        }
+        #[cfg(windows)]
+        {
+            windows::spawn(&mut cmd)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (child, parent_thread) = crate::process_group::spawn(cmd)?;
+            Ok(Self {
+                child,
+                _parent_thread: parent_thread,
+                killed: false,
+            })
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            Ok(Self {
+                child: cmd.spawn()?,
+                killed: false,
+            })
         }
     }
-    pub fn child(&mut self) -> &mut Child {
-        &mut self.child
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        #[cfg(target_os = "linux")]
+        if !self.killed {
+            return crate::process_group::status(self.id(), libc::WNOHANG);
+        }
+        self.child.try_wait()
+    }
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        #[cfg(target_os = "linux")]
+        if !self.killed {
+            self.child.stdin.take();
+            return crate::process_group::status(self.id(), 0)?
+                .ok_or_else(|| io::Error::other("missing child exit status"));
+        }
+        self.child.wait()
     }
     pub fn kill(&mut self) {
         if self.killed {
@@ -155,6 +156,12 @@ impl Tree {
                 self._job.as_raw_handle(),
                 1,
             );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Reap only after removal so the registered group ID cannot be reused.
+            let _ = crate::process_group::status(self.id(), 0);
+            crate::process_group::remove(self.id());
         }
         let _ = self.child.wait();
     }

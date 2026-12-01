@@ -589,6 +589,10 @@ fn split_credentials_are_filtered_in_live_deltas_replay_and_snapshot() {
 #[ignore = "uses the locally installed pinned Codex; no model turn"]
 fn real_codex_handshake_and_finish() {
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    let _evidence =
+        crate::windows_evidence::SandboxEvidence::new(dir.path(), &dir.path().join("codex"))
+            .unwrap();
     let settings = Settings::default();
     let backend = ServiceBackend::new(
         Store::open_in(dir.path(), &settings).unwrap(),
@@ -616,14 +620,6 @@ fn real_codex_handshake_and_finish() {
         .call(peer, Method::SessionOpen, args.clone())
         .unwrap();
     assert!(!dir.path().join("codex/config.toml").exists());
-    if cfg!(windows) {
-        assert_eq!(session["state"], "failed");
-        assert_eq!(
-            session["error"],
-            "Windows Codex sessions are disabled until QO-02 6/7 adds the connection check"
-        );
-        return;
-    }
     assert_eq!(session["state"], "idle", "{}", session["error"]);
     assert_eq!(session["harnessVersion"], "0.162.1");
     assert!(dir.path().join("codex").is_dir());

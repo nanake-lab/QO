@@ -3316,13 +3316,11 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "jsonschema",
- "libc",
  "qo-harness",
  "qo-protocol",
  "serde",
  "serde_json",
  "uuid",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3353,11 +3351,13 @@ name = "qo-harness"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "libc",
  "qo-protocol",
  "regex",
  "serde",
  "serde_json",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

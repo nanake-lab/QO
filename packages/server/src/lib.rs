@@ -4,6 +4,9 @@ mod backend;
 mod client;
 mod connection;
 mod discovery;
+#[cfg(all(test, windows))]
+#[path = "service/windows_evidence.rs"]
+pub(crate) mod windows_evidence;
 pub use qo_harness as harness;
 mod service;
 pub use service::ServiceBackend;

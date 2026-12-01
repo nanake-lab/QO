@@ -1,9 +1,10 @@
 use crate::{
     callbacks::Callbacks,
-    tree::Tree,
     wire::{Wire, invalid},
 };
-use qo_harness::{EventSink, Harness, HarnessEvent, HarnessFactory, Reply, Started, StreamText};
+use qo_harness::{
+    EventSink, Harness, HarnessEvent, HarnessFactory, Reply, Started, StreamText, Tree,
+};
 use qo_protocol::{ApprovalKind, Choice, SessionOpenParams, Task};
 use serde_json::{Map, Value, json};
 use std::{
@@ -110,7 +111,7 @@ impl CodexFactory {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut tree = Tree::spawn(command)?;
-        let stderr = tree.child().stderr.take().unwrap();
+        let stderr = tree.take_stderr().unwrap();
         let secrets = events.secrets.clone();
         thread::Builder::new()
             .name("codex-stderr".into())
@@ -143,7 +144,7 @@ impl CodexFactory {
         let lock: Value = serde_json::from_str(include_str!("../../../config/harness.lock.json"))?;
         let expected = lock["codex"]["version"].as_str().unwrap();
         let tree = self.spawn(executable, &["--version"], task, sink)?;
-        let stdout = tree.lock().unwrap().child().stdout.take().unwrap();
+        let stdout = tree.lock().unwrap().take_stdout().unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
             let mut s = String::new();
@@ -155,7 +156,7 @@ impl CodexFactory {
             .map_err(|_| io::Error::other("Codex version query timed out"))??;
         let deadline = Instant::now() + RPC_TIMEOUT;
         let status = loop {
-            if let Some(status) = tree.lock().unwrap().child().try_wait()? {
+            if let Some(status) = tree.lock().unwrap().try_wait()? {
                 break status;
             }
             if Instant::now() >= deadline {
@@ -214,10 +215,9 @@ impl Process {
     ) -> io::Result<Self> {
         let (stdin, stdout) = {
             let mut tree = tree.lock().unwrap();
-            let child = tree.child();
             (
-                Arc::new(Mutex::new(child.stdin.take())),
-                child.stdout.take().unwrap(),
+                Arc::new(Mutex::new(tree.take_stdin())),
+                tree.take_stdout().unwrap(),
             )
         };
         let state = Arc::new(Mutex::new(State {
@@ -386,11 +386,6 @@ impl HarnessFactory for CodexFactory {
         fs::create_dir_all(&self.home)?;
         let executable = self.executable()?;
         let version = self.version(&executable, task, &sink)?;
-        if cfg!(windows) {
-            return Err(io::Error::other(
-                "Windows Codex sessions are disabled until QO-02 6/7 adds the connection check",
-            ));
-        }
         let tree = self.spawn(&executable, APP_SERVER_ARGS, task, &sink)?;
         let mut proc = Process::connect(
             tree,
@@ -509,7 +504,7 @@ impl Harness for Process {
         self.stdin.lock().unwrap().take();
         let start = Instant::now();
         while start.elapsed() < self.finish {
-            if let Some(status) = self.tree.lock().unwrap().child().try_wait()? {
+            if let Some(status) = self.tree.lock().unwrap().try_wait()? {
                 return if status.success() {
                     Ok(())
                 } else {

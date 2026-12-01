@@ -1,4 +1,22 @@
 //! Internal service/adapter interface for one assistant process.
+mod tree;
+pub use tree::Tree;
+
+#[cfg(target_os = "linux")]
+mod linux_peer;
+#[cfg(target_os = "linux")]
+mod process_group;
+#[cfg(target_os = "linux")]
+pub use linux_peer::peer_allowed;
+#[cfg(windows)]
+mod windows_peer;
+#[cfg(windows)]
+pub use windows_peer::peer_allowed;
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn peer_allowed(_: std::net::SocketAddr, _: std::net::SocketAddr) -> io::Result<bool> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(feature = "test-harness")]
 pub mod scripted;
 

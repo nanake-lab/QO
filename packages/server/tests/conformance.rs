@@ -6,6 +6,10 @@ const TARGET: Target = Target(env!("CARGO_BIN_EXE_qo-server"));
 mod connection {
     use super::TARGET;
     #[test]
+    fn get_queries_preserve_state() {
+        qo_conformance::connection::get_queries_preserve_state(&TARGET);
+    }
+    #[test]
     fn headers_and_credentials() {
         qo_conformance::connection::headers_and_credentials(&TARGET);
     }
