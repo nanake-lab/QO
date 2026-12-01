@@ -119,12 +119,26 @@ fn membership(proc_dir: &File) -> io::Result<Membership> {
     Ok(Membership { pid, parent, group })
 }
 
-pub(crate) fn contains_peer(proc_dir: &File) -> io::Result<bool> {
+pub(crate) fn vanished(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+// None means the pinned holder itself disappeared. Losing only an ancestor is an error.
+pub(crate) fn contains_peer(proc_dir: &File) -> io::Result<Option<bool>> {
+    match in_managed_group(proc_dir) {
+        Err(error) if vanished(&error) && membership(proc_dir).is_err_and(|e| vanished(&e)) => {
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
+fn in_managed_group(proc_dir: &File) -> io::Result<bool> {
     let groups = GROUPS
         .lock()
         .map_err(|_| io::Error::other("group registry poisoned"))?;
     if groups.is_empty() {
-        return Ok(false);
+        return membership(proc_dir).map(|_| false);
     }
     let mut current = proc_dir.try_clone()?;
     let mut chain: Vec<(File, Membership)> = Vec::new();
@@ -174,7 +188,7 @@ mod tests {
         let tree = Tree::spawn(cmd).unwrap();
         let pid = tree.id();
         let leader = File::open(format!("/proc/{pid}")).unwrap();
-        assert!(contains_peer(&leader).unwrap());
+        assert_eq!(contains_peer(&leader).unwrap(), Some(true));
         drop(tree);
         assert!(!GROUPS.lock().unwrap().contains(&pid));
         assert!(membership(&leader).is_err());
@@ -214,13 +228,16 @@ mod tests {
         assert_eq!(own_group.group, own_group.pid);
         assert_ne!(own_group.group, tree.id());
         for proc_dir in [&leader, &same, &separate] {
-            assert!(contains_peer(proc_dir).unwrap());
+            assert_eq!(contains_peer(proc_dir).unwrap(), Some(true));
         }
-        assert!(!contains_peer(&File::open("/proc/self").unwrap()).unwrap());
+        assert_eq!(
+            contains_peer(&File::open("/proc/self").unwrap()).unwrap(),
+            Some(false)
+        );
         assert!(tree.try_wait().unwrap().is_none());
         assert_eq!(tree.wait().unwrap().code(), Some(23));
         assert_eq!(tree.try_wait().unwrap().unwrap().code(), Some(23));
-        assert!(contains_peer(&leader).unwrap());
+        assert_eq!(contains_peer(&leader).unwrap(), Some(true));
         let pid = tree.id();
         tree.kill();
         assert!(!GROUPS.lock().unwrap().contains(&pid));
