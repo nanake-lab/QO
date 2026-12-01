@@ -149,9 +149,9 @@ impl Settings {
     }
 }
 
-pub fn read_desktop_endpoint() -> io::Result<Endpoint> {
+pub(crate) fn read_endpoint(file: &str) -> io::Result<Endpoint> {
     Ok(serde_json::from_slice(&fs::read(
-        runtime_dir()?.join("desktop.json"),
+        runtime_dir()?.join(file),
     )?)?)
 }
 

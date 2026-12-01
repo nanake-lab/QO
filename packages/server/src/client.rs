@@ -1,4 +1,4 @@
-use crate::discovery::read_desktop_endpoint;
+use crate::discovery::{Endpoint, read_endpoint};
 use qo_protocol::{InitializeResult, LoginLinkResult};
 use serde_json::{Value, json};
 use std::{
@@ -13,35 +13,46 @@ pub struct DesktopClient {
     origin: String,
 }
 
+fn connect(endpoint: &Endpoint) -> io::Result<WebSocket<TcpStream>> {
+    // Bound discovery and negotiation with the local service.
+    let timeout = Duration::from_secs(2);
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, endpoint.port);
+    let stream = TcpStream::connect_timeout(&address.into(), timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let mut upgrade = format!("ws://{address}/rpc")
+        .into_client_request()
+        .map_err(io::Error::other)?;
+    upgrade.headers_mut().insert(
+        "Origin",
+        endpoint.origin().parse().map_err(io::Error::other)?,
+    );
+    upgrade.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {}", endpoint.token)
+            .parse()
+            .map_err(io::Error::other)?,
+    );
+    // Handshake errors may include credential headers.
+    let (mut ws, _) = tungstenite::client(upgrade, stream)
+        .map_err(|_| io::Error::other("QO refused the local connection"))?;
+    let result = call(&mut ws, 1, "initialize", json!({"versions":["qo.v1"]}))?;
+    let _: InitializeResult = serde_json::from_value(result)?;
+    Ok(ws)
+}
+
+/// Connect as an external task owner and negotiate qo.v1.
+pub fn connect_native() -> io::Result<WebSocket<TcpStream>> {
+    let socket = connect(&read_endpoint("endpoint.json")?)?;
+    socket.get_ref().set_read_timeout(None)?;
+    Ok(socket)
+}
+
 impl DesktopClient {
     pub fn discover() -> io::Result<Self> {
-        let endpoint = read_desktop_endpoint()?;
-        // Bound each operation on the local service while opening the UI.
-        let timeout = Duration::from_secs(2);
-        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, endpoint.port);
-        let stream = TcpStream::connect_timeout(&address.into(), timeout)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        let mut upgrade = format!("ws://{address}/rpc")
-            .into_client_request()
-            .map_err(io::Error::other)?;
-        upgrade.headers_mut().insert(
-            "Origin",
-            endpoint.origin().parse().map_err(io::Error::other)?,
-        );
-        upgrade.headers_mut().insert(
-            "Authorization",
-            format!("Bearer {}", endpoint.token)
-                .parse()
-                .map_err(io::Error::other)?,
-        );
-        // Handshake errors may include credential headers.
-        let (mut ws, _) = tungstenite::client(upgrade, stream)
-            .map_err(|_| io::Error::other("QO refused the desktop connection"))?;
-        let result = call(&mut ws, 1, "initialize", json!({"versions":["qo.v1"]}))?;
-        let _: InitializeResult = serde_json::from_value(result)?;
+        let endpoint = read_endpoint("desktop.json")?;
         Ok(Self {
-            socket: ws,
+            socket: connect(&endpoint)?,
             origin: endpoint.origin(),
         })
     }

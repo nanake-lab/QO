@@ -11,7 +11,7 @@ use std::{
     env, fs,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{ChildStdin, Command, Stdio},
+    process::{ChildStdin, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
@@ -85,18 +85,12 @@ impl CodexFactory {
             "Codex executable missing from PATH",
         ))
     }
-    fn spawn(
-        &self,
-        executable: &Path,
-        args: &[&str],
-        task: &Task,
-        events: &EventSink,
-    ) -> io::Result<Arc<Mutex<Tree>>> {
+    fn command(&self, executable: &Path, cwd: &Path) -> Command {
         let mut command = Command::new(executable);
         command
             .env_clear()
             .env("CODEX_HOME", &self.home)
-            .current_dir(&task.cwd);
+            .current_dir(cwd);
         for name in SYSTEM_ENV {
             if let Some(value) = env::var_os(name) {
                 command.env(name, value);
@@ -106,7 +100,37 @@ impl CodexFactory {
             command.env(name, value);
         }
         command
-            .args(args)
+    }
+
+    /// Codex owns all three terminal streams throughout interactive login.
+    pub fn login(&self) -> io::Result<ExitStatus> {
+        let (executable, _) = self.checked_executable(&self.home, None)?;
+        let mut command = self.command(&executable, &self.home);
+        #[cfg(target_os = "linux")]
+        for name in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "BROWSER",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XAUTHORITY",
+        ] {
+            if let Some(value) = env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        command.arg("login").status()
+    }
+
+    fn spawn(
+        &self,
+        executable: &Path,
+        cwd: &Path,
+        events: &EventSink,
+    ) -> io::Result<Arc<Mutex<Tree>>> {
+        let mut command = self.command(executable, cwd);
+        command
+            .args(APP_SERVER_ARGS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -131,19 +155,24 @@ impl CodexFactory {
                     .lock()
                     .write_all(pending.finish(&secrets).as_bytes());
             })?;
-        let shared = Arc::new(Mutex::new(tree));
-        let weak = Arc::downgrade(&shared);
-        events.on_cancel(move || {
-            if let Some(t) = weak.upgrade() {
-                t.lock().unwrap().kill();
-            }
-        })?;
-        Ok(shared)
+        supervise(tree, Some(events))
     }
-    fn version(&self, executable: &Path, task: &Task, sink: &EventSink) -> io::Result<String> {
+    fn checked_executable(
+        &self,
+        cwd: &Path,
+        sink: Option<&EventSink>,
+    ) -> io::Result<(PathBuf, String)> {
+        fs::create_dir_all(&self.home)?;
+        let executable = self.executable()?;
         let lock: Value = serde_json::from_str(include_str!("../../../config/harness.lock.json"))?;
         let expected = lock["codex"]["version"].as_str().unwrap();
-        let tree = self.spawn(executable, &["--version"], task, sink)?;
+        let mut command = self.command(&executable, cwd);
+        command
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let tree = supervise(Tree::spawn(command)?, sink)?;
         let stdout = tree.lock().unwrap().take_stdout().unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
@@ -173,8 +202,21 @@ impl CodexFactory {
                 "Codex version mismatch: expected {expected}, actual {actual}"
             )));
         }
-        Ok(expected.into())
+        Ok((executable, expected.into()))
     }
+}
+
+fn supervise(tree: Tree, sink: Option<&EventSink>) -> io::Result<Arc<Mutex<Tree>>> {
+    let tree = Arc::new(Mutex::new(tree));
+    if let Some(sink) = sink {
+        let weak = Arc::downgrade(&tree);
+        sink.on_cancel(move || {
+            if let Some(tree) = weak.upgrade() {
+                tree.lock().unwrap().kill();
+            }
+        })?;
+    }
+    Ok(tree)
 }
 
 type Input = Arc<Mutex<Option<ChildStdin>>>;
@@ -383,10 +425,9 @@ impl HarnessFactory for CodexFactory {
         sink: EventSink,
     ) -> io::Result<Started> {
         self.register_secrets(&sink.secrets);
-        fs::create_dir_all(&self.home)?;
-        let executable = self.executable()?;
-        let version = self.version(&executable, task, &sink)?;
-        let tree = self.spawn(&executable, APP_SERVER_ARGS, task, &sink)?;
+        let cwd = Path::new(&task.cwd);
+        let (executable, version) = self.checked_executable(cwd, Some(&sink))?;
+        let tree = self.spawn(&executable, cwd, &sink)?;
         let mut proc = Process::connect(
             tree,
             sink,
@@ -401,12 +442,26 @@ impl HarnessFactory for CodexFactory {
             None,
         )?;
         send(&proc.stdin, &json!({"method":"initialized"}))?;
-        let mut options = json!({"cwd":task.cwd,"ephemeral":true,"approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":"read-only"});
+        let auth = proc.request(
+            "getAuthStatus",
+            json!({"includeToken":false,"refreshToken":false}),
+            None,
+        )?;
+        if auth["requiresOpenaiAuth"] == true && auth["authMethod"].is_null() {
+            return Err(io::Error::other(
+                "Codex is not logged in. Run `qo login codex` and open a new session.",
+            ));
+        }
+        let mut options = json!({
+            "cwd":task.cwd, "ephemeral":true, "approvalPolicy":"untrusted",
+            "approvalsReviewer":"user", "sandbox":"read-only",
+            "config":{"features.default_mode_request_user_input":true}
+        });
         if let Some(v) = &params.model {
             options["model"] = json!(v);
         }
         if let Some(v) = &params.reasoning_effort {
-            options["config"] = json!({"model_reasoning_effort":v});
+            options["config"]["model_reasoning_effort"] = json!(v);
         }
         if let Some(v) = &params.service_tier {
             options["serviceTier"] = json!(v);

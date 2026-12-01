@@ -157,6 +157,10 @@ QO 自身的契约来自 [packages/protocol/schema](../../packages/protocol/sche
 
 **决定 / 理由**　仅给 QO 启动的子进程设置专用 `CODEX_HOME=<状态目录>/codex`，启动 app-server 的私有 stdio。父进程和日常开发的 Codex 配置独立。凭据只来自明确传入子进程的环境变量或专用 CLI 的既有登录状态。服务不复制日常登录文件，不向 harness 传递 QO 令牌或任务密钥。
 
+`qo-server` 和桌面壳的 `--serve` 使用同一服务入口，默认连接 Codex。脚本 harness 只在启用 `test-harness` 的测试构建中可选。为让正常会话能向创建者提问，适配器在开线程时启用固定版的 `features.default_mode_request_user_input`。
+
+首次运行 `qo login codex` 时，QO 准备好私有状态目录，按会话相同的路径和版本规则选中 CLI，再让 `codex login` 直接使用当前终端，退出码传回调用方。Linux 登录进程额外继承已设置的 DISPLAY、XAUTHORITY、WAYLAND_DISPLAY、XDG_RUNTIME_DIR、DBUS_SESSION_BUS_ADDRESS 和 BROWSER，供图形会话打开浏览器。登录保存在专用目录。会话初始化时用 `getAuthStatus` 查询登录方式，关闭令牌返回与刷新。若 Codex 报告需要登录，服务把 `qo login codex` 提示写入失败会话。
+
 默认在服务的 PATH 中解析 Codex 可执行文件，`settings.json` 的 `codexPath` 可指定路径。每次打开会话先提交 `starting`，再释放 SQLite 写锁与服务状态锁，校验版本并握手。其他客户端此时可读取、写入或取消。启动结果通过事件线程提交为 `idle` 或 `failed`，并在同一事务定下原始回执。相同参数重试只等同一结果，取消和重启对账也能完成回执。 结束会话和轮次请求等待子进程时也释放服务锁。同一会话的进程操作按序执行，读取状态和其他会话的写入可以继续。取消会话会终止在途操作，迟到的回复不能覆盖取消状态。
 
 子进程清空继承环境后只取存在的 PATH、PATHEXT、HOME、USERPROFILE、SystemRoot、WINDIR、COMSPEC、TEMP、TMP、TMPDIR、LANG、LC_ALL、LC_CTYPE、APPDATA、LOCALAPPDATA。服务另设专用 CODEX_HOME，凭据白名单目前只有 OPENAI_API_KEY。每个会话独占一个 JSONL 进程。finish 先关闭 stdin，默认给 CLI 5 秒完成收尾，可调 `harnessFinishSeconds`，超时结束进程树。cancel 立即结束进程树。

@@ -591,6 +591,13 @@ fn split_credentials_are_filtered_in_live_deltas_replay_and_snapshot() {
 fn real_codex_handshake_and_finish() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
+    // The pinned CLI recognizes this disposable login state without a model request.
+    std::fs::create_dir_all(state.join("codex")).unwrap();
+    std::fs::write(
+        state.join("codex/auth.json"),
+        r#"{"OPENAI_API_KEY":"offline-handshake-fixture"}"#,
+    )
+    .unwrap();
     #[cfg(windows)]
     let _evidence =
         crate::windows_evidence::SandboxEvidence::new(dir.path(), &state.join("codex")).unwrap();
