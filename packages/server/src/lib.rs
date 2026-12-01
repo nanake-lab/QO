@@ -14,9 +14,16 @@ pub use service::ServiceBackend;
 pub mod storage;
 
 pub use backend::{Backend, Failure, Notifications, Peer, Role, RpcResult};
-pub use client::{DesktopClient, open_browser};
+pub use client::{DesktopClient, connect_native, open_browser};
 pub use connection::{Assets, serve_with, serve_with_factory};
 pub use discovery::{Settings, private_dirs, runtime_dir};
+
+pub fn login_codex() -> std::io::Result<std::process::ExitStatus> {
+    let settings = Settings::load()?;
+    let state = discovery::state_dir()?;
+    discovery::private_dir(&state)?;
+    settings.codex_factory(&state).login()
+}
 
 #[cfg(feature = "embedded-web")]
 pub fn run() -> std::io::Result<()> {
@@ -38,12 +45,14 @@ pub fn run_service(
         |settings| {
             let mut store = storage::Store::open(settings).map_err(std::io::Error::other)?;
             configure(&mut store);
+            let dirs = discovery::private_dirs()?;
+            let factory = factory.unwrap_or_else(|| Box::new(settings.codex_factory(&dirs[2])));
             Ok(ServiceBackend::new(
                 store,
                 settings,
                 discovery::workspaces()?,
-                discovery::private_dirs()?,
-                factory,
+                dirs,
+                Some(factory),
             )?)
         },
         |_, link| {

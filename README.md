@@ -1,20 +1,26 @@
 # QO
 
-QO is a local Rust service for coding-agent clients. The Tauri v2 desktop app and the browser share a React/TypeScript frontend. This first slice starts the service, authenticates each client, and negotiates `qo.v1`. Task execution and approval delivery are planned for the Codex adapter.
+QO runs Codex sessions on your machine. The client that creates a task receives its approval requests and questions. The Tauri desktop app and the browser share the same interface.
 
 ## Run locally
 
 Install Rust through rustup (this workspace pins 1.99.0), Node.js 24, pnpm 12.11.2 and the native dependencies for your platform. [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
 
-```sh
-pnpm install --frozen-lockfile
-pnpm build:web
-cargo run --locked -p qo-desktop
-```
+1. Install the native Codex CLI **0.162.1**, the version pinned in [the harness lock](config/harness.lock.json). Put the directory containing the native `codex` or `codex.exe` on PATH, or set `codexPath` in QO's `settings.json` to the absolute executable path. From a source checkout, build the web assets and install the QO commands:
+
+   ```sh
+   pnpm install --frozen-lockfile
+   pnpm build:web
+   cargo install --locked --path packages/server --bins
+   ```
+
+2. Run `qo login codex` and confirm the login in your browser. Codex saves the login under QO's state directory for future sessions.
+3. Start QO with `qo-server`, or run `cargo run --locked -p qo-desktop` from the checkout to start the desktop app.
+4. Run `qo open` in another terminal to open the local interface in your default browser.
 
 The desktop app starts or attaches to the service. Closing the window hides it. Use the tray to restore the window, open QO in your default browser, or enable launch at login. Starting the desktop app again focuses its existing window. Quitting the shell leaves the independent service running.
 
-For a browser-only session, start the service with `cargo run --locked -p qo-server`. While the service is running, choose **在浏览器中打开** in the tray or run **`qo open`**. Use `qo open --print` to print a fresh link for a headless session. The tray action and `qo open` both request a fresh one-use link and open the system default browser. From a source checkout the equivalent command is `cargo run --locked -p qo-server --bin qo -- open`. To put the command on your Cargo bin path, run `cargo install --locked --path packages/server --bin qo` after building the web assets.
+To reopen the interface, choose **在浏览器中打开** in the tray or run `qo open` again. Use `qo open --print` to print a fresh one-use link for a headless session.
 
 The default listener is `127.0.0.1:47261`. The configuration location and the port and login-link lifetime settings are in the [architecture decision](docs/adr/0001-architecture.md).
 
@@ -36,4 +42,4 @@ cargo deny --locked check licenses
 
 ## 中文
 
-QO 的 Rust 服务可以单独运行。桌面窗口和浏览器都加载服务提供的 React 网页，用一次性链接换取会话 cookie。关掉页面后，可以从托盘选择「在浏览器中打开」，也可以运行 `qo open`。当前可验证登录、握手和关窗后的后台运行；任务执行与审批交付按后续卡实施。[产品定义](docs/PRODUCT.md) · [架构决定](docs/adr/0001-architecture.md)
+首次使用先装固定版 Codex 0.162.1，让 QO 能从 PATH 或 `settings.json` 的 `codexPath` 找到原生可执行文件。按上面的命令构建并安装 QO，运行 `qo login codex`，在浏览器确认登录。然后启动 `qo-server` 或桌面应用，另开终端运行 `qo open`。QO 会保留自己的 Codex 登录。关闭页面后，可从托盘选择「在浏览器中打开」或再次运行 `qo open`。[产品定义](docs/PRODUCT.md) · [架构决定](docs/adr/0001-architecture.md)
