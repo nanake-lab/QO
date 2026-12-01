@@ -72,6 +72,7 @@ pub(crate) fn workspaces() -> io::Result<PathBuf> {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Settings {
+    pub workspaces_root: Option<PathBuf>,
     pub output_batch_bytes: usize,
     pub codex_path: PathBuf,
     pub harness_finish_seconds: u64,
@@ -87,6 +88,7 @@ impl Default for Settings {
         // A stable unprivileged port keeps browser bookmarks usable across restarts.
         // Two minutes leaves time to switch to the browser and bounds a lost link's lifetime.
         Self {
+            workspaces_root: None,          // Use the platform's QO data directory.
             output_batch_bytes: 256 * 1024, // Limit consecutive deltas per transaction so other events get a turn.
             codex_path: "codex".into(),
             harness_finish_seconds: 5, // Let CLI flush its thread before forcing tree shutdown.

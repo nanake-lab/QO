@@ -167,7 +167,11 @@ Linux 为每个助手创建独立进程组，在服务内存中登记。创建�
 
 **禁用根不挡读取。** QO 不拦助手读文件。需要让助手绝对读不到某份数据时，由数据的主人用不同的系统账户隔离。禁用根和 QO 的状态、配置、运行目录都不能用作工作目录。
 
-默认工作目录位于受管根下，以 taskId 命名，同一任务内的会话共用。客户端也可声明任务独占的现有目录及 forbiddenRoots。创建任务和启动每个进程前，解析实际绝对路径，跟随符号链接及 Windows junction，按平台大小写和路径分量比较。目录位于禁用根内或覆盖禁用根、与其他活动任务目录重叠、无法解析，或进入 QO 私有数据区时，拒绝启动。
+创建任务时，服务在受管根下创建以 taskId 命名的默认目录。客户端也可以用 cwd 声明一个现有目录。任务保存普通绝对路径，并保留声明路径中的链接以便下次复查。Windows 盘符路径去掉扩展前缀，网络共享使用普通 UNC 路径。
+
+服务先解析每个 forbiddenRoot，再解析 cwd，跟随符号链接和 Windows junction。路径按分量比较，Windows 忽略大小写。路径无法解析、cwd 不是目录、cwd 与禁用根相等或互相包含、cwd 位于 QO 私有目录内或等于它，均返回 `invalid_params`。若 cwd 与其他未关闭任务的目录相等或互相包含，返回 `conflict`。拒绝创建时不保存任务、回执或事件。错误说明具体原因，其他任务的目录保密。
+
+每次打开会话，服务在调用进程工厂前重新解析路径并按同一顺序检查，排除本任务。默认目录丢失时重建，声明的目录必须仍然存在。复查失败就把原因写入会话的 error，以 failed 结束并保存回执。工厂收到本次解析的实际路径。链接在会话期间改指后，其他任务仍须避开该会话启动时的目录。
 
 写操作要由任务创建者一次性批准。QO 以只读沙箱启动临时线程，核对 cwd、只读、无网络以及 `untrusted` / `user` 审批设置。禁用自动评审、会话放行和扩权规则。可继续执行哪些只读命令由固定版的内置可信规则决定，QO 只转交 harness 实际发出的请求。
 
@@ -187,6 +191,8 @@ Windows 为 app-server 指定 `windows.sandbox="unelevated"` 和 `features.prefe
 
 数据库版本 2 为输入和审批保存最少的回调路由、存续状态，以便强杀后仍能识别撤销的请求。题目、回答及审批原始材料只在内存中处理。启动在发布端点之前完成对账，同一事务里结束失联会话、轮次和运行中的条目，写入公开事件，撤销未决回调，并把已记录但未确认交付的决定标成 `unknown`。
 
+版本 3 在任务归属记录中保存 cwd 是否由服务创建。旧任务用创建请求的摘要核对目录来源，外部任务在所有者重新连接时核对。若脱敏后的旧字段无法还原请求，已有目录仍可使用。目录缺失时，创建者可恢复目录，或用原参数重试 `task.create` 以确认来源。
+
 运行中遇到致命存储错误时，服务先终止托管的助手，把出错环节和错误类别写入标准错误，再以退出码 1 结束进程。这样会释放监听端口和实例锁，桌面壳下次连接时就能启动服务，用原数据库完成对账。
 
 | 用途 | Windows | 其他系统 |
@@ -195,7 +201,7 @@ Windows 为 app-server 指定 `windows.sandbox="unelevated"` 和 `features.prefe
 | 运行锁、endpoint.json 与 desktop.json | `%LOCALAPPDATA%/QO/run` | `$XDG_RUNTIME_DIR/qo`，缺失时使用上述私有状态目录内的 `run` |
 | 用户配置 | `%LOCALAPPDATA%/QO/config` | `$XDG_CONFIG_HOME/qo`，默认 `~/.config/qo` |
 
-运行时文件的权限见第 2 节。状态目录也限当前用户。重启恢复事务、高水位与任务归属，处理失联会话后再开放订阅。默认工作根为 Windows 的 `%LOCALAPPDATA%/QO/workspaces` 或其他系统的 `$XDG_DATA_HOME/qo/workspaces`（默认 `~/.local/share/qo/workspaces`）。此路径可配置。启动时校验它与私有状态、配置、运行目录互不覆盖。[XDG 目录规范](https://specifications.freedesktop.org/basedir-spec/latest/)
+运行时文件的权限见第 2 节。状态目录也限当前用户。重启恢复事务、高水位与任务归属，处理失联会话后再开放订阅。默认工作根为 Windows 的 `%LOCALAPPDATA%/QO/workspaces` 或其他系统的 `$XDG_DATA_HOME/qo/workspaces`（默认 `~/.local/share/qo/workspaces`）。可在 `settings.json` 的 `workspacesRoot` 指定绝对路径。服务启动时创建受管根并解析真实路径。它与状态、配置、运行目录中的任何一个相等或互相包含时，服务报告冲突的两个目录并停止启动。更换受管根后，新任务使用新位置，旧任务沿用已保存的 cwd。[XDG 目录规范](https://specifications.freedesktop.org/basedir-spec/latest/)
 
 ## 9. 用量与档位
 

@@ -7,6 +7,7 @@ mod discovery;
 #[cfg(all(test, windows))]
 #[path = "service/windows_evidence.rs"]
 pub(crate) mod windows_evidence;
+mod workspace;
 pub use qo_harness as harness;
 mod service;
 pub use service::ServiceBackend;
@@ -41,6 +42,7 @@ pub fn run_service(
                 store,
                 settings,
                 discovery::workspaces()?,
+                discovery::private_dirs()?,
                 factory,
             )?)
         },

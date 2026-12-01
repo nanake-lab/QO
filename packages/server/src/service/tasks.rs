@@ -1,6 +1,24 @@
 use super::*;
 use sha2::{Digest as _, Sha256};
+use std::path::Path;
 use subtle::ConstantTimeEq;
+
+// V2 preserved the request hash but not the cwd origin. An explicit cwd can have exactly
+// the default spelling. Only recreate a directory when the original request proves it.
+fn legacy_default(task: &Task, fingerprint: &[u8; 32], owner_key: Option<&str>) -> bool {
+    let mut request = json!({"taskId":task.task_id,"name":task.name});
+    if let Some(group) = &task.group {
+        request["group"] = json!(group);
+    }
+    if let Some(key) = owner_key {
+        request["ownerKey"] = json!(key);
+    }
+    if task.forbidden_roots.is_empty() && hash(&request) == *fingerprint {
+        return true;
+    }
+    request["forbiddenRoots"] = json!(task.forbidden_roots);
+    hash(&request) == *fingerprint
+}
 
 impl ServiceBackend {
     pub(super) fn write_once(
@@ -48,13 +66,21 @@ impl ServiceBackend {
                 params_hash: &params_hash,
             };
             if let Some(first) = c.tx.first_reply(&key)? {
+                if m == Method::TaskCreate {
+                    c.tx.db.execute(
+                        "UPDATE owners SET managed_cwd=?2 WHERE task=?1 AND managed_cwd IS NULL",
+                        rusqlite::params![task, p.get("cwd").is_none()],
+                    )?;
+                }
                 return Ok((first, false));
             }
             if issued(c.tx, id)? {
                 return Err(ErrorReason::Conflict.into());
             }
             let value = match m {
-                Method::TaskCreate => self.create_task(c, peer, decode(p.clone())?, params_hash)?,
+                Method::TaskCreate => {
+                    self.create_task(c, &l, peer, decode(p.clone())?, params_hash)?
+                }
                 Method::TurnStart => self.start_turn(c, decode(p.clone())?)?,
                 Method::TurnAppend => {
                     let args: TurnAppendParams = decode(p.clone())?;
@@ -106,14 +132,27 @@ impl ServiceBackend {
     fn create_task(
         &self,
         c: &mut Change<'_, '_>,
+        live: &Live,
         peer: Peer,
         args: TaskCreateParams,
         params_hash: [u8; 32],
     ) -> Result<Value> {
         let id = &args.task_id;
+        let managed = args.cwd.is_none();
+        let mut forbidden_roots = args.forbidden_roots.unwrap_or_default();
+        let cwd = match args.cwd {
+            Some(path) => path,
+            None => workspace::ordinary(&self.workspaces.root.join(id))?,
+        };
+        self.checked_paths(c.tx, live, id, &cwd, managed, &forbidden_roots)?;
+        let cwd = workspace::ordinary(Path::new(&cwd))?;
+        for root in &mut forbidden_roots {
+            *root = workspace::ordinary(Path::new(root))?;
+        }
         c.tx.insert_owner(
             id,
             &storage::Owner {
+                managed_cwd: Some(managed),
                 key_hash: args.owner_key.map(|k| Sha256::digest(k).into()),
                 creation_hash: params_hash,
             },
@@ -122,17 +161,8 @@ impl ServiceBackend {
             task_id: id.clone(),
             name: self.secrets.text(&args.name),
             group: args.group.as_deref().map(|s| self.secrets.text(s)),
-            cwd: args
-                .cwd
-                .as_deref()
-                .map(|s| self.secrets.text(s))
-                .unwrap_or_else(|| self.workspaces.join(id).to_string_lossy().into_owned()),
-            forbidden_roots: args
-                .forbidden_roots
-                .unwrap_or_default()
-                .iter()
-                .map(|s| self.secrets.text(s))
-                .collect(),
+            cwd,
+            forbidden_roots,
             created_by: if peer.role == Role::Browser {
                 Creator::Ui
             } else {
@@ -142,6 +172,34 @@ impl ServiceBackend {
             created_at: now(),
             closed_at: None,
         })
+    }
+    fn checked_paths(
+        &self,
+        db: &View<'_>,
+        live: &Live,
+        id: &str,
+        cwd: &str,
+        managed: bool,
+        forbidden: &[String],
+    ) -> Result<(String, Vec<String>)> {
+        let other = db
+            .db
+            .prepare("SELECT body ->> '$.cwd' FROM tasks WHERE state='open' AND id<>?")?
+            .query_map([id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let running = live
+            .session_cwds
+            .values()
+            .filter(|(task, _)| task != id)
+            .map(|(_, path)| path);
+        self.workspaces.check(
+            Path::new(cwd),
+            managed,
+            forbidden,
+            &other,
+            running,
+            &self.secrets,
+        )
     }
     pub(super) fn open_session(&self, peer: Peer, args: Value) -> Result<Value> {
         let fingerprint = hash(&args);
@@ -162,7 +220,7 @@ impl ServiceBackend {
             if issued(c.tx, &args.session_id)? {
                 return Err(ErrorReason::Conflict.into());
             }
-            let task: Task = object(c.tx, Projection::Task, &args.task_id)?;
+            let mut task: Task = object(c.tx, Projection::Task, &args.task_id)?;
             if task.state != TaskState::Open {
                 return Err(ErrorReason::Conflict.into());
             }
@@ -186,9 +244,35 @@ impl ServiceBackend {
             };
             let pending = c.session(&s)?;
             c.tx.record_reply(&key, &pending)?;
+            let owner = c.tx.owner(&task.task_id)?.ok_or(ErrorReason::NotFound)?;
+            let managed = owner.managed_cwd.unwrap_or_else(|| {
+                owner.key_hash.is_none() && legacy_default(&task, &owner.creation_hash, None)
+            });
+            match self.checked_paths(
+                c.tx,
+                &live,
+                &task.task_id,
+                &task.cwd,
+                managed,
+                &task.forbidden_roots,
+            ) {
+                Ok((cwd, roots)) => {
+                    task.cwd = cwd;
+                    task.forbidden_roots = roots;
+                }
+                Err(storage::Error::Workspace { message, .. }) => {
+                    c.end(s, SessionState::Failed, Some(message.into()), None)?;
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
             Ok(Some(task))
         })?;
         if let Some(task) = task {
+            live.session_cwds.insert(
+                args.session_id.clone(),
+                (task.task_id.clone(), PathBuf::from(&task.cwd)),
+            );
             let mut sink = EventSink::new(args.session_id.clone(), self.events.clone());
             sink.secrets = self.secrets.clone();
             live.starting
@@ -230,13 +314,20 @@ impl ServiceBackend {
         if peer.role != Role::External {
             return Err(ErrorReason::Forbidden.into());
         }
-        let t: Task = self.store.read(|db| {
+        let t: Task = self.store.write(|db| {
             let owner = db.owner(&p.task_id)?.ok_or(ErrorReason::NotFound)?;
-            let digest: [u8; 32] = Sha256::digest(p.owner_key).into();
+            let digest: [u8; 32] = Sha256::digest(&p.owner_key).into();
             if !owner.key_hash.is_some_and(|k| bool::from(k.ct_eq(&digest))) {
                 return Err(ErrorReason::Forbidden.into());
             }
-            object(db, Projection::Task, &p.task_id)
+            let task = object(db, Projection::Task, &p.task_id)?;
+            if owner.managed_cwd.is_none()
+                && legacy_default(&task, &owner.creation_hash, Some(&p.owner_key))
+            {
+                db.db
+                    .execute("UPDATE owners SET managed_cwd=1 WHERE task=?", [&p.task_id])?;
+            }
+            Ok(task)
         })?;
         l.holders.insert(p.task_id.clone(), peer.id);
         self.send_pending(l, peer, Some(&p.task_id))?;

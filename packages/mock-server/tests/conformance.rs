@@ -22,6 +22,10 @@ mod connection {
 mod tasks {
     use super::TARGET;
     #[test]
+    fn working_directories() {
+        qo_conformance::tasks::working_directories(&TARGET);
+    }
+    #[test]
     fn ownership_and_close() {
         qo_conformance::tasks::ownership_and_close(&TARGET);
     }

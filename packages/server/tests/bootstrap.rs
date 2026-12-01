@@ -86,11 +86,11 @@ fn newer_database_stops_real_service_before_discovery() {
     });
     fs::create_dir_all(&state).unwrap();
     let db = rusqlite::Connection::open(state.join("qo.sqlite3")).unwrap();
-    db.execute_batch("PRAGMA user_version = 3").unwrap();
+    db.execute_batch("PRAGMA user_version = 4").unwrap();
     drop(db);
     let error = startup_error(root.path(), isolated(root.path(), SERVER));
     assert!(
-        error.contains("Version(3)") || error.contains("database version 3"),
+        error.contains("Version(4)") || error.contains("database version 4"),
         "{error}"
     );
 }
@@ -126,5 +126,46 @@ fn zero_event_limits_are_rejected_before_startup() {
         });
         fs::write(config.join("settings.json"), format!(r#"{{"{field}":0}}"#)).unwrap();
         assert!(startup_error(root.path(), command).contains(field));
+    }
+}
+
+#[test]
+fn managed_root_must_be_disjoint_from_each_private_directory() {
+    for (name, windows, unix) in [
+        ("runtime", "QO/run", "run/qo"),
+        ("config", "QO/config", "config/qo"),
+        ("state", "QO/state", "state/qo"),
+    ] {
+        for placement in ["inside", "equal", "ancestor"] {
+            let root = tempfile::tempdir().unwrap();
+            let command = TARGET.command(root.path(), 47261, Default::default());
+            let private = root.path().join(if cfg!(windows) { windows } else { unix });
+            let managed = match placement {
+                "inside" => private.join("nested"),
+                "equal" => private.clone(),
+                _ => private.parent().unwrap().to_owned(),
+            };
+            let config = root.path().join(if cfg!(windows) {
+                "QO/config"
+            } else {
+                "config/qo"
+            });
+            fs::write(
+                config.join("settings.json"),
+                serde_json::json!({"workspacesRoot": managed}).to_string(),
+            )
+            .unwrap();
+            let error = startup_error(root.path(), command);
+            // On Windows the common parent includes all three, checked in runtime/config/state order.
+            let expected = if cfg!(windows) && placement == "ancestor" {
+                "runtime"
+            } else {
+                name
+            };
+            assert!(
+                error.contains("workspacesRoot") && error.contains(expected),
+                "{error}"
+            );
+        }
     }
 }
