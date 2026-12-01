@@ -1,10 +1,10 @@
 use crate::wire::{Client, Secrets, http};
 use serde_json::{Value, json};
 use std::{
-    fs,
-    net::{TcpListener, TcpStream},
+    fs, io,
+    net::TcpListener,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -128,22 +128,38 @@ pub struct Instance<'a> {
 }
 impl<'a> Instance<'a> {
     pub fn start(target: &'a dyn Target, options: Options) -> Self {
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let available_port = || {
+            TcpListener::bind(("127.0.0.1", 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
         let mut s = Self {
             process: None,
             root: tempfile::tempdir().unwrap(),
             target,
             options,
-            port,
+            port: available_port(),
             secrets: Secrets::default(),
             native: String::new(),
             desktop: String::new(),
         };
-        s.restart();
+        // Bound retries for the gap between releasing our port and the child binding it.
+        const MAX_PORT_RETRIES: usize = 5;
+        let mut retries = 0;
+        while let Err((status, stderr)) = s.launch() {
+            let bind = format!("bind 127.0.0.1:{}:", s.port);
+            let in_use = stderr
+                .lines()
+                .any(|line| line.contains("kind: AddrInUse,") && line.contains(&bind));
+            if !in_use || retries == MAX_PORT_RETRIES {
+                panic!("service exited during startup ({status}): {stderr}");
+            }
+            eprintln!("retrying initial service bind after AddrInUse");
+            s.port = available_port();
+            retries += 1;
+        }
         s
     }
     pub fn root(&self) -> &Path {
@@ -154,37 +170,54 @@ impl<'a> Instance<'a> {
     }
     pub fn restart(&mut self) {
         drop(self.process.take());
-        let mut cmd = self.target.command(self.root(), self.port, self.options);
-        if self.options.capture_stderr {
-            cmd.stderr(Stdio::piped());
+        if let Err((status, stderr)) = self.launch() {
+            panic!("service exited during restart ({status}): {stderr}");
         }
-        let mut child = Process(cmd.stdout(Stdio::null()).spawn().unwrap());
-        // Connect does not prove publication; obtain an HTTP response from the running router.
+    }
+    fn launch(&mut self) -> Result<(), (ExitStatus, String)> {
+        let mut cmd = self.target.command(self.root(), self.port, self.options);
+        let mut child = Process(
+            cmd.stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let dir = self.target.discovery(self.root());
+        let read = |name: &str| -> io::Result<String> {
+            let record: Value = serde_json::from_slice(&fs::read(dir.join(name))?).unwrap();
+            assert_eq!(record["port"], self.port);
+            Ok(record["token"].as_str().unwrap().to_owned())
+        };
+        // The other listener can already accept connections. Wait for this child's publication.
         let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            assert!(
-                child.0.try_wait().unwrap().is_none(),
-                "service exited during startup"
-            );
-            if TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
-                break;
+        let desktop = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                return Err((
+                    status,
+                    io::read_to_string(child.0.stderr.take().unwrap()).unwrap(),
+                ));
+            }
+            match read("desktop.json") {
+                Ok(token) if token != self.desktop => break token,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => panic!("reading desktop discovery: {e}"),
             }
             assert!(Instant::now() < deadline, "service startup timed out");
             thread::sleep(Duration::from_millis(20));
-        }
+        };
         let host = format!("127.0.0.1:{}", self.port);
         assert_eq!(http(self.port, "GET /", &[("Host", &host)], "").0, 200);
-        let dir = self.target.discovery(self.root());
-        let read = |name: &str| {
-            let record: Value = serde_json::from_slice(&fs::read(dir.join(name)).unwrap()).unwrap();
-            assert_eq!(record["port"], self.port);
-            let token = record["token"].as_str().unwrap().to_owned();
-            self.secrets.add(&token);
-            token
-        };
-        self.native = read("endpoint.json");
-        self.desktop = read("desktop.json");
+        self.native = read("endpoint.json").unwrap();
+        self.desktop = desktop;
+        self.secrets.add(&self.native);
+        self.secrets.add(&self.desktop);
+        if !self.options.capture_stderr {
+            let mut stderr = child.0.stderr.take().unwrap();
+            thread::spawn(move || io::copy(&mut stderr, &mut io::stderr()));
+        }
         self.process = Some(child);
+        Ok(())
     }
     pub(crate) fn wait_for_failure(&mut self) -> String {
         let child = &mut self.process.as_mut().unwrap().0;
