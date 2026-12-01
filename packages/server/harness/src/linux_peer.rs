@@ -7,7 +7,7 @@ use std::{
 };
 
 fn unidentified() -> io::Error {
-    io::Error::other("cannot identify a unique TCP peer")
+    io::Error::other("cannot identify TCP peer")
 }
 
 // proc prints one native-endian u32 for IPv4, four for IPv6.
@@ -56,9 +56,9 @@ fn peer_inode(local: SocketAddr, remote: SocketAddr) -> io::Result<u64> {
     inode.ok_or_else(unidentified)
 }
 
-// Walk only visible descriptor tables. A missing or non-unique socket owner cannot be authenticated.
-fn owner(target: &Path) -> io::Result<(File, PathBuf)> {
-    let mut found = None;
+// A client and its newly forked child can both hold the same socket.
+fn owners(target: &Path) -> io::Result<Vec<(File, PathBuf)>> {
+    let mut found = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
         if entry
@@ -86,9 +86,6 @@ fn owner(target: &Path) -> io::Result<(File, PathBuf)> {
             let fd = fd?;
             match fs::read_link(fd.path()) {
                 Ok(link) if link == target => {
-                    if found.is_some() {
-                        return Err(unidentified());
-                    }
                     // Anchor both the stat read and the descriptor recheck to this PID's lifetime.
                     let proc_dir = File::open(&process)?;
                     let pinned_fd =
@@ -97,7 +94,7 @@ fn owner(target: &Path) -> io::Result<(File, PathBuf)> {
                     if fs::read_link(&pinned_fd)? != target {
                         return Err(unidentified());
                     }
-                    found = Some((proc_dir, pinned_fd));
+                    found.push((proc_dir, pinned_fd));
                     // Multiple descriptors in this PID still represent a single process.
                     break;
                 }
@@ -111,7 +108,10 @@ fn owner(target: &Path) -> io::Result<(File, PathBuf)> {
             }
         }
     }
-    found.ok_or_else(unidentified)
+    if found.is_empty() {
+        return Err(unidentified());
+    }
+    Ok(found)
 }
 
 pub fn peer_allowed(local: SocketAddr, remote: SocketAddr) -> io::Result<bool> {
@@ -120,12 +120,21 @@ pub fn peer_allowed(local: SocketAddr, remote: SocketAddr) -> io::Result<bool> {
     }
     let inode = peer_inode(local, remote)?;
     let target = PathBuf::from(format!("socket:[{inode}]"));
-    let (process, fd) = owner(&target)?;
-    let managed = crate::process_group::contains_peer(&process)?;
-    if fs::read_link(fd)? != target || peer_inode(local, remote)? != inode {
+    let holders = owners(&target)?;
+    for (process, _) in &holders {
+        if crate::process_group::contains_peer(process)? {
+            return Ok(false);
+        }
+    }
+    for (_, fd) in &holders {
+        if fs::read_link(fd)? != target {
+            return Err(unidentified());
+        }
+    }
+    if peer_inode(local, remote)? != inode {
         return Err(unidentified());
     }
-    Ok(!managed)
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -145,29 +154,43 @@ mod tests {
             let inode = peer_inode(local, remote).unwrap();
             let link = fs::read_link(format!("/proc/self/fd/{}", client.as_raw_fd())).unwrap();
             assert_eq!(link, PathBuf::from(format!("socket:[{inode}]")));
-            let (owner, _) = super::owner(&link).unwrap();
-            assert_eq!(
-                fs::read_link(format!("/proc/self/fd/{}", owner.as_raw_fd())).unwrap(),
-                PathBuf::from(format!("/proc/{}", std::process::id()))
-            );
+            let own = PathBuf::from(format!("/proc/{}", std::process::id()));
+            assert!(owners(&link).unwrap().iter().any(|(process, _)| {
+                fs::read_link(format!("/proc/self/fd/{}", process.as_raw_fd())).unwrap() == own
+            }));
             assert!(peer_allowed(local, remote).unwrap());
             assert!(peer_inode(local, SocketAddr::new(remote.ip(), 0)).is_err());
         }
     }
 
-    #[test]
-    fn rejects_a_client_socket_held_by_two_processes() {
+    fn shared_client() -> (TcpStream, TcpStream, SocketAddr, Command) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, remote) = listener.accept().unwrap();
-        let mut holder = Command::new("cat")
+        let mut holder = Command::new("cat");
+        holder
             .stdin(OwnedFd::from(client.try_clone().unwrap()))
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::null());
+        (client, server, remote, holder)
+    }
+
+    #[test]
+    fn allows_two_outside_holders() {
+        let (_client, server, remote, mut command) = shared_client();
+        let mut holder = command.spawn().unwrap();
         let result = peer_allowed(server.local_addr().unwrap(), remote);
         drop(server);
         assert!(holder.wait().unwrap().success());
-        assert!(result.is_err());
+        assert!(result.unwrap());
+    }
+
+    #[test]
+    fn rejects_a_managed_holder_sharing_with_an_outside_process() {
+        let (_client, server, remote, command) = shared_client();
+        let mut holder = crate::Tree::spawn(command).unwrap();
+        let result = peer_allowed(server.local_addr().unwrap(), remote);
+        drop(server);
+        assert!(holder.wait().unwrap().success());
+        assert!(!result.unwrap());
     }
 }
